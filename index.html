@@ -333,7 +333,7 @@ function renderFishHint() {
   const vid = getFishVoiceId();
   fishHint.textContent =
     'Voice-ID: ' + vid +
-    ' · API-Key: ' + (key ? 'gespeichert (…' + key.slice(-4) + ')' : 'nicht gesetzt (Fallback auf Systemstimme)');
+    ' · API-Key: ' + (key ? 'gespeichert (…' + key.slice(-4) + ')' : 'nicht gesetzt (nutzt automatisch Systemstimme)');
 }
 
 function pickGermanVoice() {
@@ -343,6 +343,7 @@ function pickGermanVoice() {
   return (
     voices.find(v => /^de[-_]/i.test(v.lang) && /natural|enhanced|premium|siri|anna|viktor|markus|helena/i.test(v.name)) ||
     voices.find(v => /^de[-_]/i.test(v.lang)) ||
+    voices[0] ||
     null
   );
 }
@@ -427,8 +428,10 @@ function stopSpeaking(clearMsg) {
 function speakBrowserChunks(chunks, sessionId, statusPrefix) {
   if (!hasSpeechSynthesis()) {
     setVoiceStatus('Sprachausgabe wird von diesem Browser/iPad nicht unterstützt.');
+    if (liveConversation && !ai.busy) scheduleLiveListen(250);
     return;
   }
+  try { window.speechSynthesis.resume(); } catch (e) {}
   let idx = 0;
   const deVoice = pickGermanVoice();
 
@@ -471,7 +474,11 @@ function speakBrowserChunks(chunks, sessionId, statusPrefix) {
         const code = ev && ev.error ? ev.error : 'unbekannt';
         if (code === 'interrupted' || code === 'canceled') {
           updateVoiceUI(false);
-          setVoiceStatus('');
+          if (liveConversation && !ai.busy) {
+            scheduleLiveListen(250);
+          } else {
+            setVoiceStatus('');
+          }
           return;
         }
         next();
@@ -490,11 +497,13 @@ async function speakFishChunks(chunks, sessionId, allowBrowserFallback) {
   const apiKey = getFishApiKey();
   const voiceId = getFishVoiceId();
   if (!apiKey) {
+    voiceEngine = 'browser';
+    store.set('voiceEngine', 'browser');
+    updateVoiceUI(false);
     if (allowBrowserFallback) {
-      speakBrowserChunks(chunks, sessionId, 'Kein Fish-Key – Systemstimme');
+      speakBrowserChunks(chunks, sessionId, 'Systemstimme');
     } else {
-      updateVoiceUI(false);
-      setVoiceStatus('Bitte zuerst deinen Fish Audio API-Key unter „Fish-Setup“ speichern.');
+      setVoiceStatus('Kein Fish-Key gesetzt – auf Systemstimme gewechselt.');
     }
     return;
   }
@@ -607,6 +616,10 @@ function speakText(rawText, force) {
     if (liveConversation && !ai.busy) scheduleLiveListen(250);
     return;
   }
+  if (voiceEngine === 'fish' && !getFishApiKey()) {
+    voiceEngine = 'browser';
+    store.set('voiceEngine', 'browser');
+  }
   const clean = cleanTextForSpeech(rawText);
   if (!clean) {
     if (liveConversation && !ai.busy) scheduleLiveListen(250);
@@ -634,9 +647,12 @@ function saveFishSettings() {
       return false;
     }
     store.set('fishApiKey', key);
+    voiceEngine = 'fish';
+    store.set('voiceEngine', 'fish');
   }
   fishVoiceIdInput.value = getFishVoiceId();
   fishApiKeyInput.value = '';
+  updateVoiceUI(isSpeakingNow);
   renderFishHint();
   setVoiceStatus('Fish-Audio-Einstellungen gespeichert ✓');
   return true;
@@ -865,10 +881,17 @@ function toggleLiveConversation() {
   if (!voiceEnabled) {
     voiceEnabled = true;
     store.set('voiceEnabled', true);
-    updateVoiceUI(isSpeakingNow);
   }
+  if (voiceEngine === 'fish' && !getFishApiKey()) {
+    voiceEngine = 'browser';
+    store.set('voiceEngine', 'browser');
+  }
+  updateVoiceUI(isSpeakingNow);
   updateMicUI(false);
-  setVoiceStatus('Live-Konversation gestartet – sprich jetzt ohne Senden-Klick …');
+  if (hasSpeechSynthesis()) {
+    try { window.speechSynthesis.getVoices(); window.speechSynthesis.resume(); } catch (e) {}
+  }
+  setVoiceStatus('Live-Konversation aktiv (' + (voiceEngine === 'fish' ? 'Fish Audio' : 'Systemstimme') + ') – sprich jetzt …');
   scheduleLiveListen(80);
 }
 
@@ -1463,8 +1486,12 @@ voiceToggleBtn.addEventListener('click', () => {
   if (!voiceEnabled) {
     stopSpeaking(true);
   } else {
+    if (voiceEngine === 'fish' && !getFishApiKey()) {
+      voiceEngine = 'browser';
+      store.set('voiceEngine', 'browser');
+    }
     updateVoiceUI(false);
-    setVoiceStatus('Sprachausgabe aktiviert.');
+    setVoiceStatus('Sprachausgabe aktiviert (' + (voiceEngine === 'fish' ? 'Fish Audio' : 'Systemstimme') + ').');
     speakText('Stimme aktiviert, Boss.', true);
   }
 });
@@ -1540,6 +1567,9 @@ try {
   updateMicUI(false);
   if (liveConversation) {
     setVoiceStatus('Live-Konversation bereit – tippe auf „Live: An“ oder sprich direkt.');
+  }
+  if (voiceEnabled) {
+    setVoiceStatus('Sprachausgabe bereit (' + (voiceEngine === 'fish' ? 'Fish Audio' : 'Systemstimme') + ').');
   }
   renderApi();
   renderAll();
