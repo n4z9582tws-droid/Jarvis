@@ -6,60 +6,120 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="JARVIS">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="theme-color" content="#0a1220">
+<meta name="theme-color" content="#070a10">
 <title>JARVIS</title>
 <style>
-  :root { --bg:#0a1220; --panel:#111c30; --line:#1f3050; --text:#e6f1ff; --accent:#7fd8ff; --mute:#7f93b2; }
+  :root { --bg:#070a10; --panel:#0e131d; --line:#2a1f27; --text:#f0e6e6;
+          --accent:#ff4d4d; --glow:rgba(255,60,60,.55); --mute:#9a8a90; }
   * { box-sizing:border-box; }
-  html, body { height:100%; margin:0; background:var(--bg); color:var(--text);
+  html, body { margin:0; min-height:100%; background:var(--bg); color:var(--text);
     font-family:-apple-system, system-ui, sans-serif; }
-  #app { display:flex; flex-direction:column; height:100dvh;
-    padding-top:env(safe-area-inset-top); padding-bottom:env(safe-area-inset-bottom); }
-  header { display:flex; align-items:center; justify-content:space-between;
-    padding:12px 16px; border-bottom:1px solid var(--line); }
-  header h1 { margin:0; font-size:20px; letter-spacing:4px; color:var(--accent); }
-  button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line);
-    border-radius:10px; padding:8px 14px; }
-  button:active { background:var(--line); }
-  #messages { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
+  body { background:radial-gradient(ellipse at 50% -10%, #2a0d12 0%, var(--bg) 60%) no-repeat; }
+  #app { display:flex; flex-direction:column; min-height:100dvh; gap:14px;
+    padding:calc(env(safe-area-inset-top) + 14px) 16px calc(env(safe-area-inset-bottom) + 14px); }
+
+  /* ----- Kern / Radar ----- */
+  #top { display:flex; flex-direction:column; align-items:center; gap:8px; }
+  #core { position:relative; width:150px; height:150px; border-radius:50%; cursor:pointer;
+    -webkit-tap-highlight-color:transparent; }
+  #core div { position:absolute; border-radius:50%; }
+  .sweep { inset:0; background:conic-gradient(from 0deg, rgba(255,60,60,.6), rgba(255,60,60,0) 28%);
+    animation:spin 4s linear infinite; }
+  .ring { border:1px solid rgba(255,77,77,.45); }
+  .r1 { inset:0; box-shadow:0 0 24px rgba(255,60,60,.25); }
+  .r2 { inset:20px; border-style:dashed; animation:spin 18s linear infinite reverse; }
+  .r3 { inset:42px; }
+  .dot { inset:56px; background:radial-gradient(circle, #ffb3b3 0%, var(--accent) 45%, #7a0f14 100%);
+    box-shadow:0 0 30px var(--glow), 0 0 60px rgba(255,60,60,.3); animation:pulse 2.2s ease-in-out infinite; }
+  #core.active .dot { animation-duration:.6s; }
+  #core.active .sweep { animation-duration:1.2s; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  @keyframes pulse { 0%,100% { transform:scale(.88); opacity:.85; } 50% { transform:scale(1.12); opacity:1; } }
+  #title { margin:0; font-size:22px; letter-spacing:8px; color:var(--accent); text-shadow:0 0 12px var(--glow); }
+  #greet { margin:0; font-size:18px; color:var(--text); }
+  #status { margin:0; font-size:12px; color:var(--mute); letter-spacing:1px; }
+
+  /* ----- Karten ----- */
+  #grid { flex:1; display:grid; grid-template-columns:1fr; gap:14px; min-height:0; }
+  @media (min-width:820px) {
+    #app { height:100dvh; }
+    #grid { grid-template-columns:1.6fr 1fr; }
+  }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:16px;
+    display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+  .card h2 { margin:0; padding:12px 16px; font-size:13px; letter-spacing:3px; text-transform:uppercase;
+    color:var(--accent); border-bottom:1px solid var(--line); }
+  #chatCard { height:62dvh; }
+  @media (min-width:820px) { #chatCard { height:auto; } }
+  #side { display:flex; flex-direction:column; gap:14px; min-height:0; }
+  #side .card { flex:1; }
+  .body { padding:12px 14px; overflow-y:auto; flex:1; min-height:0; }
+
+  /* ----- Chat ----- */
+  #messages { display:flex; flex-direction:column; gap:10px; padding:14px; overflow-y:auto; flex:1; min-height:0; }
   .msg { max-width:85%; padding:10px 14px; border-radius:14px; white-space:pre-wrap;
     word-wrap:break-word; line-height:1.4; }
-  .user { align-self:flex-end; background:#1b4b7a; }
-  .jarvis { align-self:flex-start; background:var(--panel); border:1px solid var(--line); }
+  .user { align-self:flex-end; background:#5a1a22; }
+  .jarvis { align-self:flex-start; background:#161d2b; border:1px solid var(--line); }
   .time { display:block; margin-top:4px; font-size:11px; color:var(--mute); }
   #bar { display:flex; gap:8px; padding:10px 12px; border-top:1px solid var(--line); }
-  #input { flex:1; font-size:16px; color:var(--text); background:var(--panel);
+  #input { flex:1; font-size:16px; color:var(--text); background:#0a0f18;
     border:1px solid var(--line); border-radius:12px; padding:12px; outline:none; }
-  #send { background:var(--accent); color:#04121f; border:none; font-weight:600; }
-  #plugins { position:fixed; inset:0; background:rgba(5,10,20,.92); display:none;
-    padding:calc(env(safe-area-inset-top) + 16px) 16px 16px; overflow-y:auto; }
-  #plugins.open { display:block; }
+  #input:focus { border-color:var(--accent); }
+  button { font:inherit; color:var(--text); background:#161d2b; border:1px solid var(--line);
+    border-radius:10px; padding:8px 14px; }
+  #send { background:var(--accent); color:#1a0507; border:none; font-weight:600; }
+
+  /* ----- Plugins / Notizen ----- */
   .plugin { display:flex; align-items:center; justify-content:space-between; gap:12px;
-    background:var(--panel); border:1px solid var(--line); border-radius:12px;
-    padding:12px 14px; margin-bottom:10px; }
+    background:#0a0f18; border:1px solid var(--line); border-radius:12px;
+    padding:10px 12px; margin-bottom:10px; }
   .plugin small { color:var(--mute); display:block; margin-top:4px; }
-  .plugin input { width:24px; height:24px; accent-color:var(--accent); }
+  .plugin input { width:24px; height:24px; accent-color:var(--accent); flex-shrink:0; }
+  .note { padding:8px 10px; margin-bottom:8px; background:#0a0f18; border:1px solid var(--line);
+    border-radius:10px; font-size:14px; line-height:1.35; word-wrap:break-word; }
+  .note b { color:var(--accent); margin-right:6px; }
+  .empty { color:var(--mute); font-size:14px; }
+
+  @media (prefers-reduced-motion:reduce) { #core div { animation:none !important; } }
 </style>
 </head>
 <body>
 <div id="app">
-  <header>
-    <h1>JARVIS</h1>
-    <button id="pluginBtn">Plugins</button>
-  </header>
-  <div id="messages"></div>
-  <div id="bar">
-    <input id="input" type="text" placeholder="Nachricht oder /hilfe" autocomplete="off" autocapitalize="sentences">
-    <button id="send">Senden</button>
+  <div id="top">
+    <div id="core" role="button" aria-label="JARVIS Kern">
+      <div class="sweep"></div>
+      <div class="ring r1"></div>
+      <div class="ring r2"></div>
+      <div class="ring r3"></div>
+      <div class="dot"></div>
+    </div>
+    <h1 id="title">JARVIS</h1>
+    <p id="greet">Ja, Boss?</p>
+    <p id="status"></p>
   </div>
-</div>
 
-<div id="plugins">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
-    <h2 style="margin:0;color:var(--accent)">Plugins</h2>
-    <button id="pluginClose">Schließen</button>
+  <div id="grid">
+    <section class="card" id="chatCard">
+      <h2>Chat</h2>
+      <div id="messages"></div>
+      <div id="bar">
+        <input id="input" type="text" placeholder="Nachricht oder /hilfe" autocomplete="off" autocapitalize="sentences">
+        <button id="send">Senden</button>
+      </div>
+    </section>
+
+    <div id="side">
+      <section class="card">
+        <h2>Plugins</h2>
+        <div class="body" id="pluginList"></div>
+      </section>
+      <section class="card">
+        <h2>Notizen &amp; Aufgaben</h2>
+        <div class="body" id="noteList"></div>
+      </section>
+    </div>
   </div>
-  <div id="pluginList"></div>
 </div>
 
 <script>
@@ -196,17 +256,19 @@ function handleInput(text) {
   return 'Unbekannter Befehl oder Plugin ausgeschaltet: /' + cmd;
 }
 
-function send() {
-  const input = document.getElementById('input');
-  const text = input.value.trim();
-  if (!text) return;
-  input.value = '';
-  addMessage('user', text);
-  const reply = handleInput(text);
-  if (reply) addMessage('jarvis', reply);
+// ---------- Dashboard-Anzeige ----------
+const core = document.getElementById('core');
+function pulseCore() {
+  core.classList.add('active');
+  setTimeout(() => core.classList.remove('active'), 1200);
 }
 
-// ---------- Plugin-Übersicht ----------
+function renderStatus() {
+  const on = plugins.filter(p => isEnabled(p.id)).length;
+  document.getElementById('status').textContent =
+    'SYSTEM ONLINE · PLUGINS AKTIV: ' + on + '/' + plugins.length;
+}
+
 function renderPlugins() {
   const list = document.getElementById('pluginList');
   list.innerHTML = '';
@@ -226,6 +288,8 @@ function renderPlugins() {
     box.addEventListener('change', () => {
       enabled[p.id] = box.checked;
       store.set('enabled', enabled);
+      renderStatus();
+      renderNotes();
     });
     row.appendChild(info);
     row.appendChild(box);
@@ -233,20 +297,62 @@ function renderPlugins() {
   });
 }
 
+function renderNotes() {
+  const box = document.getElementById('noteList');
+  box.innerHTML = '';
+  const hint = document.createElement('div');
+  hint.className = 'empty';
+  if (!isEnabled('notizen')) {
+    hint.textContent = 'Plugin „Notizen“ ist ausgeschaltet.';
+    box.appendChild(hint);
+    return;
+  }
+  const notes = store.get('notes', []);
+  if (!notes.length) {
+    hint.textContent = 'Noch keine Notizen. Tippe z. B. /notiz Milch kaufen';
+    box.appendChild(hint);
+    return;
+  }
+  notes.forEach((n, i) => {
+    const d = document.createElement('div');
+    d.className = 'note';
+    const num = document.createElement('b');
+    num.textContent = (i + 1) + '.';
+    d.appendChild(num);
+    d.appendChild(document.createTextNode(n.text));
+    box.appendChild(d);
+  });
+}
+
+// ---------- Senden ----------
+function send() {
+  const input = document.getElementById('input');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  pulseCore();
+  addMessage('user', text);
+  const reply = handleInput(text);
+  if (reply) addMessage('jarvis', reply);
+  renderNotes();
+  renderStatus();
+}
+
 // ---------- Start ----------
 document.getElementById('send').addEventListener('click', send);
 document.getElementById('input').addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); send(); }
 });
-document.getElementById('pluginBtn').addEventListener('click', () => {
-  renderPlugins();
-  document.getElementById('plugins').classList.add('open');
-});
-document.getElementById('pluginClose').addEventListener('click', () => {
-  document.getElementById('plugins').classList.remove('open');
+core.addEventListener('click', () => {
+  pulseCore();
+  document.getElementById('greet').textContent = 'Ja, Boss?';
+  document.getElementById('input').focus();
 });
 
 renderAll();
+renderPlugins();
+renderNotes();
+renderStatus();
 if (!messages.length) {
   addMessage('jarvis', 'JARVIS online. Tippe /hilfe, um die Befehle zu sehen.');
 }
