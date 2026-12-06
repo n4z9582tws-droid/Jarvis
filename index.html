@@ -679,4 +679,169 @@ async function askExternal(text) {
   const m = { role: 'jarvis', text: '…', ts: Date.now() };
   messages.push(m);
   const el = renderMessage(m);
-  msgBox.scroll
+  msgBox.scrollTop = msgBox.scrollHeight;
+
+  ai.extHistory.push({ role: 'user', content: text });
+  const request = [{ role: 'system', content: SYSTEM_PROMPT }, ...ai.extHistory.slice(-8)];
+
+  try {
+    const out = await callExternal(request, 600);
+    m.text = out || '(keine Antwort erhalten)';
+    ai.extHistory.push({ role: 'assistant', content: m.text });
+  } catch (e) {
+    m.text = 'Externe KI: ' + ((e && e.message) ? e.message : String(e));
+    ai.extHistory.pop();
+  }
+  el.txt.textContent = m.text;
+  msgBox.scrollTop = msgBox.scrollHeight;
+  persist();
+  ai.busy = false;
+  core.classList.remove('active');
+}
+
+// ---------- Modus-Umschalter ----------
+function setMode(mode) {
+  aiMode = mode === 'external' ? 'external' : 'local';
+  store.set('aiMode', aiMode);
+  modeLocal.classList.toggle('on', aiMode === 'local');
+  modeExt.classList.toggle('on', aiMode === 'external');
+  localBox.style.display = aiMode === 'local' ? 'block' : 'none';
+  extBox.style.display = aiMode === 'external' ? 'block' : 'none';
+  renderStatus();
+}
+
+async function askAI(text) {
+  if (aiMode === 'external') await askExternal(text);
+  else await askLocal(text);
+}
+
+// ---------- Dashboard-Anzeige ----------
+function pulseCore() {
+  core.classList.add('active');
+  setTimeout(() => { if (!ai.busy) core.classList.remove('active'); }, 1200);
+}
+
+function renderStatus() {
+  const on = plugins.filter(p => isEnabled(p.id)).length;
+  const localStates = {
+    idle: 'NICHT GELADEN',
+    loading: 'LÄDT ' + Math.round(ai.progress * 100) + ' %',
+    ready: 'BEREIT',
+    unsupported: 'KEIN WEBGPU',
+    error: 'FEHLER'
+  };
+  const kiText = aiMode === 'external'
+    ? (getApiKey() ? 'EXTERN BEREIT' : 'EXTERN: KEIN KEY')
+    : 'LOKAL ' + localStates[ai.state];
+  document.getElementById('status').textContent =
+    'SYSTEM ONLINE · PLUGINS AKTIV: ' + on + '/' + plugins.length + ' · KI: ' + kiText;
+}
+
+function renderPlugins() {
+  const list = document.getElementById('pluginList');
+  list.innerHTML = '';
+  plugins.forEach(p => {
+    const row = document.createElement('div');
+    row.className = 'plugin';
+    const info = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = p.name;
+    const desc = document.createElement('small');
+    desc.textContent = p.description;
+    info.appendChild(title);
+    info.appendChild(desc);
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = isEnabled(p.id);
+    box.addEventListener('change', () => {
+      enabled[p.id] = box.checked;
+      store.set('enabled', enabled);
+      renderStatus();
+      renderNotes();
+    });
+    row.appendChild(info);
+    row.appendChild(box);
+    list.appendChild(row);
+  });
+}
+
+function renderNotes() {
+  const box = document.getElementById('noteList');
+  box.innerHTML = '';
+  const hint = document.createElement('div');
+  hint.className = 'empty';
+  if (!isEnabled('notizen')) {
+    hint.textContent = 'Plugin „Notizen“ ist ausgeschaltet.';
+    box.appendChild(hint);
+    return;
+  }
+  const notes = getNotes();
+  if (!notes.length) {
+    hint.textContent = 'Noch keine Notizen. Tippe z. B. /notiz Milch kaufen';
+    box.appendChild(hint);
+    return;
+  }
+  notes.forEach((n, i) => {
+    const d = document.createElement('div');
+    d.className = 'note';
+    const num = document.createElement('b');
+    num.textContent = (i + 1) + '.';
+    d.appendChild(num);
+    d.appendChild(document.createTextNode(n.text));
+    box.appendChild(d);
+  });
+}
+
+// ---------- Senden ----------
+async function send() {
+  const input = document.getElementById('input');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  pulseCore();
+  addMessage('user', text);
+  if (text.startsWith('/')) {
+    const reply = handleCommand(text);
+    if (reply) addMessage('jarvis', reply);
+    renderNotes();
+    renderStatus();
+  } else {
+    await askAI(text);
+  }
+}
+
+// ---------- Start ----------
+document.getElementById('send').addEventListener('click', send);
+document.getElementById('input').addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); send(); }
+});
+aiBtn.addEventListener('click', loadModel);
+modeLocal.addEventListener('click', () => setMode('local'));
+modeExt.addEventListener('click', () => setMode('external'));
+apiSaveBtn.addEventListener('click', () => { if (saveApi()) setApiText('Gespeichert ✓ ' + apiText.textContent, false); });
+apiTestBtn.addEventListener('click', testApi);
+apiClearBtn.addEventListener('click', clearApiKey);
+core.addEventListener('click', () => {
+  pulseCore();
+  document.getElementById('greet').textContent = 'Ja, Boss?';
+  document.getElementById('input').focus();
+});
+
+try {
+  apiBaseInput.value = getApiBase();
+  apiModelInput.value = getApiModel();
+  renderApi();
+  renderAll();
+  renderPlugins();
+  renderNotes();
+  setAi('idle');
+  setMode(aiMode);
+  if (!messages.length) {
+    addMessage('jarvis', 'JARVIS online. Tippe /hilfe für Befehle. Für freie Antworten: „KI laden“ (lokal) oder Modus „Extern (API)“ einrichten.');
+  }
+} catch (e) {
+  window.__jarvisError('Fehler beim Start: ' + ((e && e.message) ? e.message : String(e)));
+}
+</script>
+</body>
+</html>
