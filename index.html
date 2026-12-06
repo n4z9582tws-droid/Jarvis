@@ -83,6 +83,8 @@
   button:disabled { opacity:.5; }
   #micBtn { background:#161d2b; border:1px solid var(--line); font-weight:600; white-space:nowrap; }
   #micBtn.listening { background:var(--accent); color:#1a0507; border-color:var(--accent); }
+  #liveBtn { background:#161d2b; border:1px solid var(--line); font-weight:600; white-space:nowrap; }
+  #liveBtn.on { background:var(--accent); color:#1a0507; border-color:var(--accent); }
   #send { background:var(--accent); color:#1a0507; border:none; font-weight:600; }
 
   /* ----- Lokale / Externe KI ----- */
@@ -206,7 +208,8 @@
       <div id="voiceBar"></div>
       <div id="bar">
         <input id="input" type="text" placeholder="Nachricht oder /hilfe" autocomplete="off" autocapitalize="sentences">
-        <button type="button" id="micBtn" aria-pressed="false" title="Per Mikrofon sprechen">Mikro</button>
+        <button type="button" id="micBtn" aria-pressed="false" title="Einmal sprechen und ins Feld schreiben">Mikro</button>
+        <button type="button" id="liveBtn" aria-pressed="false" title="Ununterbrochene Konversation ohne Senden-Klick">Live: Aus</button>
         <button id="send">Senden</button>
       </div>
     </section>
@@ -433,7 +436,12 @@ function speakBrowserChunks(chunks, sessionId, statusPrefix) {
     if (sessionId !== speechSessionId) return;
     if (idx >= chunks.length) {
       updateVoiceUI(false);
-      setVoiceStatus(voiceEnabled ? 'Sprachausgabe bereit.' : '');
+      if (liveConversation && !ai.busy) {
+        setVoiceStatus('Live-Modus hört wieder zu …');
+        scheduleLiveListen(250);
+      } else {
+        setVoiceStatus(voiceEnabled ? 'Sprachausgabe bereit.' : '');
+      }
       return;
     }
     const part = chunks[idx++];
@@ -585,14 +593,25 @@ async function speakFishChunks(chunks, sessionId, allowBrowserFallback) {
 
   if (sessionId === speechSessionId) {
     updateVoiceUI(false);
-    setVoiceStatus(voiceEnabled ? 'Sprachausgabe bereit.' : '');
+    if (liveConversation && !ai.busy) {
+      setVoiceStatus('Live-Modus hört wieder zu …');
+      scheduleLiveListen(250);
+    } else {
+      setVoiceStatus(voiceEnabled ? 'Sprachausgabe bereit.' : '');
+    }
   }
 }
 
 function speakText(rawText, force) {
-  if (!force && !voiceEnabled) return;
+  if (!force && !voiceEnabled) {
+    if (liveConversation && !ai.busy) scheduleLiveListen(250);
+    return;
+  }
   const clean = cleanTextForSpeech(rawText);
-  if (!clean) return;
+  if (!clean) {
+    if (liveConversation && !ai.busy) scheduleLiveListen(250);
+    return;
+  }
   const limited = clean.length > 1200 ? clean.slice(0, 1200) + ' … gekürzt.' : clean;
   const chunks = splitIntoChunks(limited, 220);
 
@@ -631,61 +650,114 @@ if (hasSpeechSynthesis() && typeof window.speechSynthesis.addEventListener === '
   });
 }
 
-// ---------- Spracherkennung (Mikrofon / Voice-to-Text) ----------
+// ---------- Spracherkennung & Ununterbrochene Live-Konversation ----------
 const micBtn = document.getElementById('micBtn');
+const liveBtn = document.getElementById('liveBtn');
 const SpeechRecognitionCtor =
   (typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition)) || null;
 
 let recognition = null;
 let isListeningNow = false;
+let liveConversation = Boolean(store.get('liveConversation', false));
+let liveRestartTimer = null;
+let autoSendOnEnd = false;
+let lastSpokenTranscript = '';
 
 function updateMicUI(listening) {
   isListeningNow = Boolean(listening);
   micBtn.classList.toggle('listening', isListeningNow);
   micBtn.setAttribute('aria-pressed', isListeningNow ? 'true' : 'false');
   micBtn.textContent = isListeningNow ? 'Hört zu…' : 'Mikro';
+
+  liveBtn.classList.toggle('on', liveConversation);
+  liveBtn.setAttribute('aria-pressed', liveConversation ? 'true' : 'false');
+  liveBtn.textContent = liveConversation ? (isListeningNow ? 'Live: Hört…' : 'Live: An') : 'Live: Aus';
+
   if (!isListeningNow && !ai.busy && !isSpeakingNow) {
     core.classList.remove('active');
   }
 }
 
-function stopListening(silent) {
+function clearLiveRestartTimer() {
+  if (liveRestartTimer) {
+    clearTimeout(liveRestartTimer);
+    liveRestartTimer = null;
+  }
+}
+
+function stopListening(silent, disableLive) {
+  clearLiveRestartTimer();
+  autoSendOnEnd = false;
+  if (disableLive) {
+    liveConversation = false;
+    store.set('liveConversation', false);
+  }
   if (recognition) {
-    try { recognition.stop(); } catch (e) {}
+    try { recognition.onend = null; recognition.stop(); } catch (e) {}
+    recognition = null;
   }
   updateMicUI(false);
   if (!silent) setVoiceStatus('');
 }
 
-function startListening() {
+function scheduleLiveListen(delayMs = 250) {
+  clearLiveRestartTimer();
+  if (!liveConversation) return;
+  if (ai.busy || isSpeakingNow || isListeningNow) return;
+  liveRestartTimer = setTimeout(() => {
+    liveRestartTimer = null;
+    if (!liveConversation || ai.busy || isSpeakingNow || isListeningNow) return;
+    startRecognition({ autoSend: true, fromLive: true });
+  }, delayMs);
+}
+
+function startRecognition(options = {}) {
+  const autoSend = Boolean(options.autoSend);
+  const fromLive = Boolean(options.fromLive);
   const inputEl = document.getElementById('input');
+
   if (!SpeechRecognitionCtor) {
-    setVoiceStatus('Spracherkennung wird in diesem Browser/iPad nicht unterstützt. Du kannst die Diktierfunktion der iPad-Tastatur (Mikrofon-Taste unten) nutzen.');
+    liveConversation = false;
+    store.set('liveConversation', false);
+    updateMicUI(false);
+    setVoiceStatus('Spracherkennung wird in diesem Browser/iPad nicht unterstützt. Du kannst die Diktierfunktion der iPad-Tastatur nutzen.');
+    return;
+  }
+
+  if (isListeningNow) {
+    if (fromLive) return;
+    stopListening(true, true);
     return;
   }
 
   stopSpeaking(false);
-  if (isListeningNow) {
-    stopListening(true);
-    return;
-  }
+  autoSendOnEnd = autoSend;
+  lastSpokenTranscript = '';
 
   try {
-    recognition = new SpeechRecognitionCtor();
-    recognition.lang = 'de-DE';
-    recognition.interimResults = true;
-    recognition.continuous = false;
-    recognition.maxAlternatives = 1;
+    const rec = new SpeechRecognitionCtor();
+    recognition = rec;
+    rec.lang = 'de-DE';
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.maxAlternatives = 1;
 
     let finalTranscript = '';
+    let interimTranscript = '';
 
-    recognition.onstart = () => {
+    rec.onstart = () => {
+      if (recognition !== rec) return;
       updateMicUI(true);
       core.classList.add('active');
-      setVoiceStatus('Mikrofon aktiv – sprich jetzt auf Deutsch …');
+      if (liveConversation) {
+        setVoiceStatus('Live-Konversation aktiv – sprich frei, JARVIS sendet automatisch ab …');
+      } else {
+        setVoiceStatus('Mikrofon aktiv – sprich jetzt auf Deutsch …');
+      }
     };
 
-    recognition.onresult = (event) => {
+    rec.onresult = (event) => {
+      if (recognition !== rec) return;
       let interim = '';
       finalTranscript = '';
       for (let i = 0; i < event.results.length; i++) {
@@ -694,42 +766,110 @@ function startListening() {
         if (res.isFinal) finalTranscript += txt;
         else interim += txt;
       }
-      const combined = (finalTranscript || interim).trim();
+      interimTranscript = interim.trim();
+      const combined = (finalTranscript || interimTranscript).trim();
       if (combined) {
+        lastSpokenTranscript = combined;
         inputEl.value = combined;
       }
     };
 
-    recognition.onerror = (ev) => {
+    rec.onerror = (ev) => {
+      if (recognition !== rec) return;
+      recognition = null;
+      const shouldAutoSend = autoSendOnEnd;
+      autoSendOnEnd = false;
       updateMicUI(false);
+
       const code = (ev && ev.error) ? ev.error : 'unbekannt';
       if (code === 'not-allowed' || code === 'service-not-allowed') {
+        liveConversation = false;
+        store.set('liveConversation', false);
+        updateMicUI(false);
         setVoiceStatus('Mikrofon-Zugriff verweigert. Prüfe in iPadOS Einstellungen → Safari / Mikrofon die Berechtigung.');
-      } else if (code === 'no-speech') {
-        setVoiceStatus('Keine Sprache erkannt. Erneut auf „Mikro“ tippen und sprechen.');
-      } else if (code === 'aborted') {
-        setVoiceStatus('');
+        return;
+      }
+      if (code === 'no-speech') {
+        if (liveConversation) {
+          setVoiceStatus('Live-Modus wartet auf deine Stimme …');
+          scheduleLiveListen(300);
+        } else {
+          setVoiceStatus('Keine Sprache erkannt. Erneut auf „Mikro“ tippen und sprechen.');
+        }
+        return;
+      }
+      if (code === 'aborted') {
+        if (liveConversation && !ai.busy && !isSpeakingNow) scheduleLiveListen(350);
+        else setVoiceStatus('');
+        return;
+      }
+      if (liveConversation) {
+        setVoiceStatus('Mikrofon (' + code + ') – starte Live-Modus neu …');
+        scheduleLiveListen(700);
       } else {
         setVoiceStatus('Mikrofon-Fehler (' + code + '). Alternativ die Mikrofon-Taste der iPad-Tastatur nutzen.');
       }
     };
 
-    recognition.onend = () => {
+    rec.onend = () => {
+      if (recognition === rec) recognition = null;
+      const shouldAutoSend = autoSendOnEnd;
+      autoSendOnEnd = false;
       updateMicUI(false);
-      const spoken = (inputEl.value || '').trim();
+
+      const spoken = ((inputEl.value || '') || lastSpokenTranscript || '').trim();
+      if (spoken && shouldAutoSend) {
+        inputEl.value = spoken;
+        setVoiceStatus('Sende an JARVIS: „' + spoken + '“ …');
+        send({ fromVoice: true });
+        return;
+      }
+
       if (spoken) {
         setVoiceStatus('Erkannt: „' + spoken + '“ – tippe auf Senden oder sende direkt ab.');
         inputEl.focus();
+      } else if (liveConversation) {
+        scheduleLiveListen(250);
       } else if (voiceBar.textContent.startsWith('Mikrofon aktiv')) {
         setVoiceStatus('');
       }
     };
 
-    recognition.start();
+    rec.start();
   } catch (e) {
+    recognition = null;
+    autoSendOnEnd = false;
     updateMicUI(false);
-    setVoiceStatus('Mikrofon konnte nicht gestartet werden: ' + ((e && e.message) ? e.message : String(e)));
+    if (liveConversation) {
+      setVoiceStatus('Live-Start verzögert – versuche erneut …');
+      scheduleLiveListen(800);
+    } else {
+      setVoiceStatus('Mikrofon konnte nicht gestartet werden: ' + ((e && e.message) ? e.message : String(e)));
+    }
   }
+}
+
+function startListening() {
+  startRecognition({ autoSend: false, fromLive: false });
+}
+
+function toggleLiveConversation() {
+  liveConversation = !liveConversation;
+  store.set('liveConversation', liveConversation);
+  if (!liveConversation) {
+    stopListening(false, true);
+    stopSpeaking(true);
+    setVoiceStatus('Live-Konversation beendet.');
+    return;
+  }
+  if (!voiceEnabled) {
+    voiceEnabled = true;
+    store.set('voiceEnabled', true);
+    updateVoiceUI(isSpeakingNow);
+  }
+  updateMicUI(false);
+  setVoiceStatus('Live-Konversation gestartet – sprich jetzt ohne Senden-Klick …');
+  scheduleLiveListen(80);
 }
 
 // ---------- Chat ----------
@@ -1026,6 +1166,9 @@ async function askLocal(text) {
   persist();
   ai.busy = false;
   if (!isSpeakingNow && !isListeningNow) core.classList.remove('active');
+  if (liveConversation && !isSpeakingNow && !isListeningNow) {
+    scheduleLiveListen(250);
+  }
 }
 
 // ---------- Externe KI (OpenAI-kompatible Chat-Completions-API) ----------
@@ -1191,6 +1334,9 @@ async function askExternal(text) {
   persist();
   ai.busy = false;
   if (!isSpeakingNow && !isListeningNow) core.classList.remove('active');
+  if (liveConversation && !isSpeakingNow && !isListeningNow) {
+    scheduleLiveListen(250);
+  }
 }
 
 // ---------- Modus-Umschalter ----------
@@ -1287,11 +1433,15 @@ function renderNotes() {
 }
 
 // ---------- Senden ----------
-async function send() {
-  if (isListeningNow) stopListening(true);
+async function send(options = {}) {
+  const fromVoice = Boolean(options && options.fromVoice);
+  if (isListeningNow) stopListening(true, false);
   const input = document.getElementById('input');
   const text = input.value.trim();
-  if (!text) return;
+  if (!text) {
+    if (liveConversation && !ai.busy && !isSpeakingNow) scheduleLiveListen(250);
+    return;
+  }
   input.value = '';
   pulseCore();
   addMessage('user', text);
@@ -1300,6 +1450,7 @@ async function send() {
     if (reply) addMessage('jarvis', reply, { speak: false });
     renderNotes();
     renderStatus();
+    if (liveConversation && !ai.busy && !isSpeakingNow) scheduleLiveListen(250);
   } else {
     await askAI(text);
   }
@@ -1357,7 +1508,11 @@ micBtn.addEventListener('click', () => {
   startListening();
 });
 
-document.getElementById('send').addEventListener('click', send);
+liveBtn.addEventListener('click', () => {
+  toggleLiveConversation();
+});
+
+document.getElementById('send').addEventListener('click', () => send());
 document.getElementById('input').addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); send(); }
 });
@@ -1383,8 +1538,8 @@ try {
   renderFishHint();
   updateVoiceUI(false);
   updateMicUI(false);
-  if (voiceEnabled) {
-    setVoiceStatus('Sprachausgabe bereit (' + (voiceEngine === 'fish' ? 'Fish Audio' : 'Systemstimme') + ').');
+  if (liveConversation) {
+    setVoiceStatus('Live-Konversation bereit – tippe auf „Live: An“ oder sprich direkt.');
   }
   renderApi();
   renderAll();
