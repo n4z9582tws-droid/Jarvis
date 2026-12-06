@@ -253,7 +253,6 @@
 </div>
 
 <script type="module">
-// Meldet der Fehleranzeige oben: Das Skript wurde gestartet.
 window.__jarvisBooted = true;
 
 // ---------- Speicher (lokal im Browser) ----------
@@ -293,11 +292,11 @@ let voiceEnabled = Boolean(store.get('voiceEnabled', false));
 let voiceEngine = store.get('voiceEngine', 'fish');
 if (voiceEngine !== 'browser' && voiceEngine !== 'fish') voiceEngine = 'fish';
 
-let speakingTimer = null;
 let currentAudio = null;
 let currentAudioUrl = null;
 let ttsAbortCtrl = null;
 let isSpeakingNow = false;
+let speechSessionId = 0;
 
 function getFishVoiceId() {
   const v = store.get('fishVoiceId', '');
@@ -328,7 +327,7 @@ function renderFishHint() {
   const vid = getFishVoiceId();
   fishHint.textContent =
     'Voice-ID: ' + vid +
-    ' · API-Key: ' + (key ? 'gespeichert (…' + key.slice(-4) + ')' : 'nicht gesetzt (Fallback auf Browser-Stimme)');
+    ' · API-Key: ' + (key ? 'gespeichert (…' + key.slice(-4) + ')' : 'nicht gesetzt (Fallback auf Systemstimme)');
 }
 
 function pickGermanVoice() {
@@ -352,6 +351,31 @@ function cleanTextForSpeech(text) {
     .trim();
 }
 
+function splitIntoChunks(text, maxLen = 220) {
+  const sentences = text.match(/[^.!?]+[.!?]+(?:\s|$)|[^.!?]+$/g) || [text];
+  const chunks = [];
+  let cur = '';
+  for (const raw of sentences) {
+    const s = raw.trim();
+    if (!s) continue;
+    if ((cur + ' ' + s).trim().length <= maxLen) {
+      cur = (cur + ' ' + s).trim();
+    } else {
+      if (cur) chunks.push(cur);
+      if (s.length <= maxLen) {
+        cur = s;
+      } else {
+        for (let i = 0; i < s.length; i += maxLen) {
+          chunks.push(s.slice(i, i + maxLen).trim());
+        }
+        cur = '';
+      }
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks.length ? chunks : [text];
+}
+
 function updateVoiceUI(speaking) {
   isSpeakingNow = Boolean(speaking);
   voiceToggleBtn.classList.toggle('on', voiceEnabled);
@@ -372,13 +396,15 @@ function cleanupAudioUrl() {
 }
 
 function stopSpeaking(clearMsg) {
-  clearTimeout(speakingTimer);
+  speechSessionId += 1;
   if (ttsAbortCtrl) {
     try { ttsAbortCtrl.abort(); } catch (e) {}
     ttsAbortCtrl = null;
   }
   if (currentAudio) {
     try {
+      currentAudio.onended = null;
+      currentAudio.onerror = null;
       currentAudio.pause();
       currentAudio.currentTime = 0;
     } catch (e) {}
@@ -392,62 +418,71 @@ function stopSpeaking(clearMsg) {
   if (clearMsg) setVoiceStatus('');
 }
 
-function speakWithBrowser(spokenText, statusPrefix) {
+function speakBrowserChunks(chunks, sessionId, statusPrefix) {
   if (!hasSpeechSynthesis()) {
     setVoiceStatus('Sprachausgabe wird von diesem Browser/iPad nicht unterstützt.');
     return;
   }
-  try {
-    const utter = new SpeechSynthesisUtterance(spokenText);
-    const deVoice = pickGermanVoice();
-    if (deVoice) {
-      utter.voice = deVoice;
-      utter.lang = deVoice.lang || 'de-DE';
-    } else {
-      utter.lang = 'de-DE';
-    }
-    utter.rate = 1.02;
-    utter.pitch = 1.0;
+  let idx = 0;
+  const deVoice = pickGermanVoice();
 
-    utter.onstart = () => {
-      updateVoiceUI(true);
-      core.classList.add('active');
-      setVoiceStatus((statusPrefix ? statusPrefix + ' · ' : '') + 'JARVIS spricht (' + (deVoice ? deVoice.name : 'de-DE') + ') …');
-    };
-    utter.onend = () => {
-      clearTimeout(speakingTimer);
+  const next = () => {
+    if (sessionId !== speechSessionId) return;
+    if (idx >= chunks.length) {
       updateVoiceUI(false);
       setVoiceStatus(voiceEnabled ? 'Sprachausgabe bereit.' : '');
-    };
-    utter.onerror = (ev) => {
-      clearTimeout(speakingTimer);
-      updateVoiceUI(false);
-      const code = ev && ev.error ? ev.error : 'unbekannt';
-      if (code === 'interrupted' || code === 'canceled') {
-        setVoiceStatus('');
+      return;
+    }
+    const part = chunks[idx++];
+    try {
+      const utter = new SpeechSynthesisUtterance(part);
+      if (deVoice) {
+        utter.voice = deVoice;
+        utter.lang = deVoice.lang || 'de-DE';
       } else {
-        setVoiceStatus('Sprachausgabe-Hinweis: ' + code);
+        utter.lang = 'de-DE';
       }
-    };
+      utter.rate = 1.02;
+      utter.pitch = 1.0;
 
-    window.speechSynthesis.speak(utter);
-    speakingTimer = setTimeout(() => {
-      updateVoiceUI(false);
-      if (voiceEnabled) setVoiceStatus('Sprachausgabe bereit.');
-    }, Math.min(25000, Math.max(4000, spokenText.length * 85)));
-  } catch (e) {
-    updateVoiceUI(false);
-    setVoiceStatus('Browser-Stimme fehlgeschlagen: ' + ((e && e.message) ? e.message : String(e)));
-  }
+      utter.onstart = () => {
+        if (sessionId !== speechSessionId) return;
+        updateVoiceUI(true);
+        core.classList.add('active');
+        setVoiceStatus((statusPrefix ? statusPrefix + ' · ' : '') + 'JARVIS spricht (' + (deVoice ? deVoice.name : 'de-DE') + ') …');
+      };
+      utter.onend = () => {
+        if (sessionId !== speechSessionId) return;
+        next();
+      };
+      utter.onerror = (ev) => {
+        if (sessionId !== speechSessionId) return;
+        const code = ev && ev.error ? ev.error : 'unbekannt';
+        if (code === 'interrupted' || code === 'canceled') {
+          updateVoiceUI(false);
+          setVoiceStatus('');
+          return;
+        }
+        next();
+      };
+
+      window.speechSynthesis.speak(utter);
+    } catch (e) {
+      if (sessionId === speechSessionId) next();
+    }
+  };
+
+  next();
 }
 
-async function speakWithFishAudio(spokenText, allowBrowserFallback) {
+async function speakFishChunks(chunks, sessionId, allowBrowserFallback) {
   const apiKey = getFishApiKey();
   const voiceId = getFishVoiceId();
   if (!apiKey) {
     if (allowBrowserFallback) {
-      speakWithBrowser(spokenText, 'Kein Fish-Key – Systemstimme');
+      speakBrowserChunks(chunks, sessionId, 'Kein Fish-Key – Systemstimme');
     } else {
+      updateVoiceUI(false);
       setVoiceStatus('Bitte zuerst deinen Fish Audio API-Key unter „Fish-Setup“ speichern.');
     }
     return;
@@ -457,83 +492,97 @@ async function speakWithFishAudio(spokenText, allowBrowserFallback) {
   core.classList.add('active');
   setVoiceStatus('Lade Fish Audio Stimme …');
 
-  const ctrl = new AbortController();
-  ttsAbortCtrl = ctrl;
-  const timeout = setTimeout(() => ctrl.abort(), 20000);
+  for (let i = 0; i < chunks.length; i++) {
+    if (sessionId !== speechSessionId) return;
+    const part = chunks[i];
+    const ctrl = new AbortController();
+    ttsAbortCtrl = ctrl;
+    const timeout = setTimeout(() => ctrl.abort(), 20000);
 
-  try {
-    const res = await fetch(FISH_TTS_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + apiKey,
-        'model': 's1'
-      },
-      body: JSON.stringify({
-        text: spokenText,
-        reference_id: voiceId,
-        format: 'mp3',
-        normalize: true
-      }),
-      signal: ctrl.signal
-    });
-    clearTimeout(timeout);
-    if (ttsAbortCtrl === ctrl) ttsAbortCtrl = null;
+    try {
+      const res = await fetch(FISH_TTS_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + apiKey,
+          'model': 's1'
+        },
+        body: JSON.stringify({
+          text: part,
+          reference_id: voiceId,
+          format: 'mp3',
+          normalize: true
+        }),
+        signal: ctrl.signal
+      });
+      clearTimeout(timeout);
+      if (ttsAbortCtrl === ctrl) ttsAbortCtrl = null;
+      if (sessionId !== speechSessionId) return;
 
-    if (!res.ok) {
-      let detail = '';
-      try {
-        const errJson = await res.json();
-        detail = errJson && (errJson.message || errJson.detail || '');
-      } catch (e) {}
-      throw new Error('Fish Audio Fehler (' + res.status + ')' + (detail ? ': ' + String(detail).slice(0, 120) : ''));
-    }
+      if (!res.ok) {
+        let detail = '';
+        try {
+          const errJson = await res.json();
+          detail = errJson && (errJson.message || errJson.detail || '');
+        } catch (e) {}
+        throw new Error('Fish Audio Fehler (' + res.status + ')' + (detail ? ': ' + String(detail).slice(0, 120) : ''));
+      }
 
-    const blob = await res.blob();
-    if (!blob || !blob.size) {
-      throw new Error('Leere Audioantwort von Fish Audio erhalten.');
-    }
+      const blob = await res.blob();
+      if (!blob || !blob.size) {
+        throw new Error('Leere Audioantwort von Fish Audio erhalten.');
+      }
+      if (sessionId !== speechSessionId) return;
 
-    cleanupAudioUrl();
-    const url = URL.createObjectURL(blob);
-    currentAudioUrl = url;
-    const audio = new Audio(url);
-    currentAudio = audio;
+      cleanupAudioUrl();
+      const url = URL.createObjectURL(blob);
+      currentAudioUrl = url;
+      const audio = new Audio(url);
+      currentAudio = audio;
 
-    audio.onplay = () => {
-      updateVoiceUI(true);
-      core.classList.add('active');
-      setVoiceStatus('JARVIS spricht (Fish Audio) …');
-    };
-    audio.onended = () => {
+      await new Promise((resolve, reject) => {
+        if (sessionId !== speechSessionId) return resolve();
+        audio.onplay = () => {
+          if (sessionId !== speechSessionId) return;
+          updateVoiceUI(true);
+          core.classList.add('active');
+          setVoiceStatus('JARVIS spricht (Fish Audio) …');
+        };
+        audio.onended = () => {
+          cleanupAudioUrl();
+          currentAudio = null;
+          resolve();
+        };
+        audio.onerror = () => {
+          cleanupAudioUrl();
+          currentAudio = null;
+          reject(new Error('Audio konnte auf dem iPad nicht abgespielt werden.'));
+        };
+        audio.play().catch(reject);
+      });
+    } catch (e) {
+      clearTimeout(timeout);
+      if (ttsAbortCtrl === ctrl) ttsAbortCtrl = null;
       cleanupAudioUrl();
       currentAudio = null;
+      if (sessionId !== speechSessionId || (e && e.name === 'AbortError')) {
+        updateVoiceUI(false);
+        return;
+      }
+      const errMsg = (e && e.message) ? e.message : String(e);
+      if (allowBrowserFallback && i === 0) {
+        speakBrowserChunks(chunks.slice(i), sessionId, 'Fish-Fallback (' + errMsg + ')');
+        return;
+      }
       updateVoiceUI(false);
-      setVoiceStatus(voiceEnabled ? 'Sprachausgabe bereit.' : '');
-    };
-    audio.onerror = () => {
-      cleanupAudioUrl();
-      currentAudio = null;
-      updateVoiceUI(false);
-      setVoiceStatus('Audio konnte auf dem iPad nicht abgespielt werden.');
-    };
-
-    await audio.play();
-  } catch (e) {
-    clearTimeout(timeout);
-    if (ttsAbortCtrl === ctrl) ttsAbortCtrl = null;
-    if (e && e.name === 'AbortError') {
-      updateVoiceUI(false);
-      setVoiceStatus('');
+      setVoiceStatus(errMsg);
       return;
     }
-    const errMsg = (e && e.message) ? e.message : String(e);
+  }
+
+  if (sessionId === speechSessionId) {
     updateVoiceUI(false);
-    if (allowBrowserFallback) {
-      speakWithBrowser(spokenText, 'Fish-Fallback (' + errMsg + ')');
-    } else {
-      setVoiceStatus(errMsg);
-    }
+    setVoiceStatus(voiceEnabled ? 'Sprachausgabe bereit.' : '');
   }
 }
 
@@ -541,13 +590,15 @@ function speakText(rawText, force) {
   if (!force && !voiceEnabled) return;
   const clean = cleanTextForSpeech(rawText);
   if (!clean) return;
-  const spokenText = clean.length > 900 ? clean.slice(0, 900) + ' … gekürzt.' : clean;
+  const limited = clean.length > 1200 ? clean.slice(0, 1200) + ' … gekürzt.' : clean;
+  const chunks = splitIntoChunks(limited, 220);
 
   stopSpeaking(false);
+  const sessionId = speechSessionId;
   if (voiceEngine === 'fish') {
-    speakWithFishAudio(spokenText, true);
+    speakFishChunks(chunks, sessionId, true);
   } else {
-    speakWithBrowser(spokenText, '');
+    speakBrowserChunks(chunks, sessionId, '');
   }
 }
 
