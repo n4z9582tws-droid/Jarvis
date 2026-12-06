@@ -37,7 +37,7 @@
   @keyframes pulse { 0%,100% { transform:scale(.88); opacity:.85; } 50% { transform:scale(1.12); opacity:1; } }
   #title { margin:0; font-size:22px; letter-spacing:8px; color:var(--accent); text-shadow:0 0 12px var(--glow); }
   #greet { margin:0; font-size:18px; color:var(--text); }
-  #status { margin:0; font-size:12px; color:var(--mute); letter-spacing:1px; }
+  #status { margin:0; font-size:12px; color:var(--mute); letter-spacing:1px; text-align:center; }
 
   /* ----- Karten ----- */
   #grid { flex:1; display:grid; grid-template-columns:1fr; gap:14px; min-height:0; }
@@ -53,6 +53,7 @@
   @media (min-width:820px) { #chatCard { height:auto; } }
   #side { display:flex; flex-direction:column; gap:14px; min-height:0; }
   #side .card { flex:1; }
+  #side .card.fixed { flex:none; }
   .body { padding:12px 14px; overflow-y:auto; flex:1; min-height:0; }
 
   /* ----- Chat ----- */
@@ -68,7 +69,17 @@
   #input:focus { border-color:var(--accent); }
   button { font:inherit; color:var(--text); background:#161d2b; border:1px solid var(--line);
     border-radius:10px; padding:8px 14px; }
+  button:disabled { opacity:.5; }
   #send { background:var(--accent); color:#1a0507; border:none; font-weight:600; }
+
+  /* ----- Lokale KI ----- */
+  #aiSelect { width:100%; font-size:16px; color:var(--text); background:#0a0f18;
+    border:1px solid var(--line); border-radius:10px; padding:10px; margin-bottom:10px; }
+  #aiBtn { width:100%; background:var(--accent); color:#1a0507; border:none; font-weight:600; padding:10px; }
+  #aiBar { height:8px; background:#0a0f18; border:1px solid var(--line); border-radius:6px;
+    margin-top:12px; overflow:hidden; display:none; }
+  #aiFill { height:100%; width:0%; background:var(--accent); box-shadow:0 0 10px var(--glow); }
+  #aiText { margin-top:10px; font-size:13px; line-height:1.4; word-wrap:break-word; }
 
   /* ----- Plugins / Notizen ----- */
   .plugin { display:flex; align-items:center; justify-content:space-between; gap:12px;
@@ -110,6 +121,15 @@
     </section>
 
     <div id="side">
+      <section class="card fixed">
+        <h2>Lokale KI</h2>
+        <div class="body">
+          <select id="aiSelect"></select>
+          <button id="aiBtn">KI laden</button>
+          <div id="aiBar"><div id="aiFill"></div></div>
+          <div id="aiText" class="empty">Beim ersten Mal wird das Modell einmalig heruntergeladen (am besten WLAN, Bildschirm anlassen).</div>
+        </div>
+      </section>
       <section class="card">
         <h2>Plugins</h2>
         <div class="body" id="pluginList"></div>
@@ -122,7 +142,7 @@
   </div>
 </div>
 
-<script>
+<script type="module">
 // ---------- Speicher (lokal im Browser) ----------
 const store = {
   get(key, fallback) {
@@ -147,12 +167,15 @@ function timeStr(ts) {
 function renderMessage(m) {
   const div = document.createElement('div');
   div.className = 'msg ' + m.role;
-  div.textContent = m.text;
+  const txt = document.createElement('span');
+  txt.textContent = m.text;
+  div.appendChild(txt);
   const t = document.createElement('span');
   t.className = 'time';
   t.textContent = timeStr(m.ts);
   div.appendChild(t);
   msgBox.appendChild(div);
+  return { div, txt };
 }
 
 function renderAll() {
@@ -161,11 +184,15 @@ function renderAll() {
   msgBox.scrollTop = msgBox.scrollHeight;
 }
 
+function persist() {
+  if (messages.length > 200) messages = messages.slice(-200);
+  store.set('messages', messages);
+}
+
 function addMessage(role, text) {
   const m = { role, text, ts: Date.now() };
   messages.push(m);
-  if (messages.length > 200) messages = messages.slice(-200);
-  store.set('messages', messages);
+  persist();
   renderMessage(m);
   msgBox.scrollTop = msgBox.scrollHeight;
 }
@@ -230,18 +257,16 @@ registerPlugin({
           if (!isEnabled(p.id)) return;
           p.commands.forEach(c => lines.push(c.usage));
         });
-        return 'Verfügbare Befehle:\n' + lines.join('\n');
+        return 'Verfügbare Befehle:\n' + lines.join('\n') +
+          '\n\nFreie Nachrichten ohne „/“ beantwortet die lokale KI (vorher „KI laden“ tippen).';
       } },
     { name: 'leeren', usage: '/leeren – Chatverlauf löschen',
       run() { clearChat(); return 'Chat geleert. Notizen bleiben erhalten.'; } }
   ]
 });
 
-// ---------- Befehlsverarbeitung ----------
-function handleInput(text) {
-  if (!text.startsWith('/')) {
-    return 'Noch kein KI-Modell verbunden. Tippe /hilfe für die verfügbaren Befehle.';
-  }
+// ---------- Befehlsverarbeitung (nur Nachrichten mit „/“) ----------
+function handleCommand(text) {
   const parts = text.slice(1).trim().split(/\s+/);
   const cmd = (parts.shift() || '').toLowerCase();
   const args = parts.join(' ');
@@ -256,17 +281,164 @@ function handleInput(text) {
   return 'Unbekannter Befehl oder Plugin ausgeschaltet: /' + cmd;
 }
 
+// ---------- Lokale KI (WebLLM, läuft komplett im Browser) ----------
+const WEBLLM_URL = 'https://esm.run/@mlc-ai/web-llm@0.2.84';
+const MODELS = [
+  { id: 'SmolLM2-360M-Instruct-q4f16_1-MLC', label: 'SmolLM2 360M – sehr schnell (ca. 380 MB)' },
+  { id: 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC', label: 'Qwen2.5 0.5B – ausgewogen (ca. 950 MB)' },
+  { id: 'Llama-3.2-1B-Instruct-q4f16_1-MLC', label: 'Llama 3.2 1B – besser (ca. 880 MB)' }
+];
+const SYSTEM_PROMPT = 'Du bist JARVIS, ein persönlicher Assistent. Antworte immer auf Deutsch, kurz, klar und freundlich. Wenn du etwas nicht sicher weißt, sag das ehrlich.';
+
+const ai = { state: 'idle', engine: null, modelId: null, busy: false, progress: 0, history: [] };
+// Zustände: idle, loading, ready, unsupported, error
+
+const aiSelect = document.getElementById('aiSelect');
+const aiBtn = document.getElementById('aiBtn');
+const aiBar = document.getElementById('aiBar');
+const aiFill = document.getElementById('aiFill');
+const aiText = document.getElementById('aiText');
+
+MODELS.forEach(m => {
+  const o = document.createElement('option');
+  o.value = m.id;
+  o.textContent = m.label;
+  aiSelect.appendChild(o);
+});
+const savedModel = store.get('aiModel', MODELS[1].id);
+if (MODELS.some(m => m.id === savedModel)) aiSelect.value = savedModel;
+
+function modelLabel(id) {
+  const m = MODELS.find(m => m.id === id);
+  return m ? m.label.split(' – ')[0] : id;
+}
+
+function setAi(state, detail, progress) {
+  ai.state = state;
+  if (typeof progress === 'number') ai.progress = progress;
+  const pct = Math.round(ai.progress * 100);
+  aiBar.style.display = state === 'loading' ? 'block' : 'none';
+  aiFill.style.width = pct + '%';
+  aiBtn.disabled = state === 'loading';
+  aiSelect.disabled = state === 'loading';
+  aiBtn.textContent = state === 'ready' ? 'Anderes Modell laden' : 'KI laden';
+  aiText.className = (state === 'error' || state === 'unsupported') ? '' : 'empty';
+  if (state === 'loading') aiText.textContent = pct + ' % – ' + (detail || '');
+  else if (state === 'ready') aiText.textContent = 'Bereit: ' + modelLabel(ai.modelId) + '. Schreib mir einfach ohne „/“.';
+  else if (state === 'unsupported') aiText.textContent = detail || 'WebGPU nicht verfügbar.';
+  else if (state === 'error') aiText.textContent = 'Fehler: ' + (detail || 'unbekannt');
+  renderStatus();
+}
+
+async function webgpuAvailable() {
+  if (!('gpu' in navigator)) return false;
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    return !!adapter;
+  } catch (e) { return false; }
+}
+
+async function loadModel() {
+  if (ai.state === 'loading') return;
+  const modelId = aiSelect.value;
+  store.set('aiModel', modelId);
+  setAi('loading', 'Prüfe WebGPU …', 0);
+
+  if (!(await webgpuAvailable())) {
+    const msg = 'Dieses iPad/Safari bietet kein WebGPU. Nötig ist Safari mit WebGPU (iPadOS 26 oder neuer; bei älteren Versionen eventuell unter Einstellungen → Safari → Erweitert → Feature-Flags „WebGPU“ aktivierbar). Chat und Plugins funktionieren weiter.';
+    setAi('unsupported', msg);
+    addMessage('jarvis', 'Lokale KI nicht möglich: ' + msg);
+    return;
+  }
+
+  try {
+    if (ai.engine) {
+      try { await ai.engine.unload(); } catch (e) {}
+      ai.engine = null;
+    }
+    setAi('loading', 'Lade KI-Bibliothek …', 0);
+    const webllm = await import(WEBLLM_URL);
+    const engine = await webllm.CreateMLCEngine(modelId, {
+      initProgressCallback: r => setAi('loading', r.text || '', r.progress || 0)
+    });
+    ai.engine = engine;
+    ai.modelId = modelId;
+    ai.history = [];
+    setAi('ready');
+    addMessage('jarvis', 'Lokale KI bereit (' + modelLabel(modelId) + '). Du kannst mir jetzt frei schreiben.');
+  } catch (e) {
+    ai.engine = null;
+    const msg = (e && e.message) ? e.message : String(e);
+    setAi('error', msg);
+    addMessage('jarvis', 'KI konnte nicht geladen werden: ' + msg +
+      '\nTipp: Internet prüfen (nur beim ersten Laden nötig) oder ein kleineres Modell wählen.');
+  }
+}
+
+async function askAI(text) {
+  if (ai.state !== 'ready' || !ai.engine) {
+    addMessage('jarvis', 'Die lokale KI ist noch nicht geladen. Tippe rechts bzw. unten auf „KI laden“ oder nutze /hilfe für Befehle.');
+    return;
+  }
+  if (ai.busy) {
+    addMessage('jarvis', 'Einen Moment, ich antworte noch auf die letzte Nachricht.');
+    return;
+  }
+  ai.busy = true;
+  core.classList.add('active');
+
+  const m = { role: 'jarvis', text: '…', ts: Date.now() };
+  messages.push(m);
+  const el = renderMessage(m);
+  msgBox.scrollTop = msgBox.scrollHeight;
+
+  ai.history.push({ role: 'user', content: text });
+  const request = [{ role: 'system', content: SYSTEM_PROMPT }, ...ai.history.slice(-8)];
+
+  try {
+    const stream = await ai.engine.chat.completions.create({
+      messages: request, stream: true, temperature: 0.7, max_tokens: 400
+    });
+    let out = '';
+    for await (const chunk of stream) {
+      const delta = (chunk.choices[0] && chunk.choices[0].delta && chunk.choices[0].delta.content) || '';
+      if (delta) {
+        out += delta;
+        el.txt.textContent = out;
+        msgBox.scrollTop = msgBox.scrollHeight;
+      }
+    }
+    m.text = out.trim() || '(keine Antwort erhalten)';
+    el.txt.textContent = m.text;
+    ai.history.push({ role: 'assistant', content: m.text });
+  } catch (e) {
+    m.text = 'KI-Fehler: ' + ((e && e.message) ? e.message : String(e));
+    el.txt.textContent = m.text;
+    ai.history.pop();
+  }
+  persist();
+  ai.busy = false;
+  core.classList.remove('active');
+}
+
 // ---------- Dashboard-Anzeige ----------
 const core = document.getElementById('core');
 function pulseCore() {
   core.classList.add('active');
-  setTimeout(() => core.classList.remove('active'), 1200);
+  setTimeout(() => { if (!ai.busy) core.classList.remove('active'); }, 1200);
 }
 
 function renderStatus() {
   const on = plugins.filter(p => isEnabled(p.id)).length;
+  const aiStates = {
+    idle: 'NICHT GELADEN',
+    loading: 'LÄDT ' + Math.round(ai.progress * 100) + ' %',
+    ready: 'BEREIT',
+    unsupported: 'KEIN WEBGPU',
+    error: 'FEHLER'
+  };
   document.getElementById('status').textContent =
-    'SYSTEM ONLINE · PLUGINS AKTIV: ' + on + '/' + plugins.length;
+    'SYSTEM ONLINE · PLUGINS AKTIV: ' + on + '/' + plugins.length + ' · KI: ' + aiStates[ai.state];
 }
 
 function renderPlugins() {
@@ -325,17 +497,21 @@ function renderNotes() {
 }
 
 // ---------- Senden ----------
-function send() {
+async function send() {
   const input = document.getElementById('input');
   const text = input.value.trim();
   if (!text) return;
   input.value = '';
   pulseCore();
   addMessage('user', text);
-  const reply = handleInput(text);
-  if (reply) addMessage('jarvis', reply);
-  renderNotes();
-  renderStatus();
+  if (text.startsWith('/')) {
+    const reply = handleCommand(text);
+    if (reply) addMessage('jarvis', reply);
+    renderNotes();
+    renderStatus();
+  } else {
+    await askAI(text);
+  }
 }
 
 // ---------- Start ----------
@@ -343,6 +519,7 @@ document.getElementById('send').addEventListener('click', send);
 document.getElementById('input').addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); send(); }
 });
+aiBtn.addEventListener('click', loadModel);
 core.addEventListener('click', () => {
   pulseCore();
   document.getElementById('greet').textContent = 'Ja, Boss?';
@@ -352,9 +529,9 @@ core.addEventListener('click', () => {
 renderAll();
 renderPlugins();
 renderNotes();
-renderStatus();
+setAi('idle');
 if (!messages.length) {
-  addMessage('jarvis', 'JARVIS online. Tippe /hilfe, um die Befehle zu sehen.');
+  addMessage('jarvis', 'JARVIS online. Tippe /hilfe für Befehle oder „KI laden“, damit ich frei antworten kann.');
 }
 </script>
 </body>
