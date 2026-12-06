@@ -1,8 +1,255 @@
 <!doctype html>
-<meta name="viewport" content="width=device-width">
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="JARVIS">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0a1220">
 <title>JARVIS</title>
-<body style="background:#0a1220;color:#7fd8ff;font-family:sans-serif;text-align:center;padding-top:30vh">
-<h1>JARVIS</h1><p>Bereit.</p>
+<style>
+  :root { --bg:#0a1220; --panel:#111c30; --line:#1f3050; --text:#e6f1ff; --accent:#7fd8ff; --mute:#7f93b2; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; background:var(--bg); color:var(--text);
+    font-family:-apple-system, system-ui, sans-serif; }
+  #app { display:flex; flex-direction:column; height:100dvh;
+    padding-top:env(safe-area-inset-top); padding-bottom:env(safe-area-inset-bottom); }
+  header { display:flex; align-items:center; justify-content:space-between;
+    padding:12px 16px; border-bottom:1px solid var(--line); }
+  header h1 { margin:0; font-size:20px; letter-spacing:4px; color:var(--accent); }
+  button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line);
+    border-radius:10px; padding:8px 14px; }
+  button:active { background:var(--line); }
+  #messages { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:85%; padding:10px 14px; border-radius:14px; white-space:pre-wrap;
+    word-wrap:break-word; line-height:1.4; }
+  .user { align-self:flex-end; background:#1b4b7a; }
+  .jarvis { align-self:flex-start; background:var(--panel); border:1px solid var(--line); }
+  .time { display:block; margin-top:4px; font-size:11px; color:var(--mute); }
+  #bar { display:flex; gap:8px; padding:10px 12px; border-top:1px solid var(--line); }
+  #input { flex:1; font-size:16px; color:var(--text); background:var(--panel);
+    border:1px solid var(--line); border-radius:12px; padding:12px; outline:none; }
+  #send { background:var(--accent); color:#04121f; border:none; font-weight:600; }
+  #plugins { position:fixed; inset:0; background:rgba(5,10,20,.92); display:none;
+    padding:calc(env(safe-area-inset-top) + 16px) 16px 16px; overflow-y:auto; }
+  #plugins.open { display:block; }
+  .plugin { display:flex; align-items:center; justify-content:space-between; gap:12px;
+    background:var(--panel); border:1px solid var(--line); border-radius:12px;
+    padding:12px 14px; margin-bottom:10px; }
+  .plugin small { color:var(--mute); display:block; margin-top:4px; }
+  .plugin input { width:24px; height:24px; accent-color:var(--accent); }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>JARVIS</h1>
+    <button id="pluginBtn">Plugins</button>
+  </header>
+  <div id="messages"></div>
+  <div id="bar">
+    <input id="input" type="text" placeholder="Nachricht oder /hilfe" autocomplete="off" autocapitalize="sentences">
+    <button id="send">Senden</button>
+  </div>
+</div>
 
+<div id="plugins">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+    <h2 style="margin:0;color:var(--accent)">Plugins</h2>
+    <button id="pluginClose">Schließen</button>
+  </div>
+  <div id="pluginList"></div>
+</div>
+
+<script>
+// ---------- Speicher (lokal im Browser) ----------
+const store = {
+  get(key, fallback) {
+    try {
+      const v = localStorage.getItem('jarvis.' + key);
+      return v === null ? fallback : JSON.parse(v);
+    } catch (e) { return fallback; }
+  },
+  set(key, value) {
+    try { localStorage.setItem('jarvis.' + key, JSON.stringify(value)); } catch (e) {}
+  }
+};
+
+// ---------- Chat ----------
+let messages = store.get('messages', []);
+const msgBox = document.getElementById('messages');
+
+function timeStr(ts) {
+  return new Date(ts).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+}
+
+function renderMessage(m) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + m.role;
+  div.textContent = m.text;
+  const t = document.createElement('span');
+  t.className = 'time';
+  t.textContent = timeStr(m.ts);
+  div.appendChild(t);
+  msgBox.appendChild(div);
+}
+
+function renderAll() {
+  msgBox.innerHTML = '';
+  messages.forEach(renderMessage);
+  msgBox.scrollTop = msgBox.scrollHeight;
+}
+
+function addMessage(role, text) {
+  const m = { role, text, ts: Date.now() };
+  messages.push(m);
+  if (messages.length > 200) messages = messages.slice(-200);
+  store.set('messages', messages);
+  renderMessage(m);
+  msgBox.scrollTop = msgBox.scrollHeight;
+}
+
+function clearChat() {
+  messages = [];
+  store.set('messages', messages);
+  renderAll();
+}
+
+// ---------- Plugin-System ----------
+// Ein Plugin ist ein Objekt: { id, name, description, commands: [{ name, usage, run(args) }] }
+// Ein neues Modul = ein neuer registerPlugin({...})-Block. Mehr ist nicht nötig.
+const plugins = [];
+function registerPlugin(plugin) { plugins.push(plugin); }
+
+let enabled = store.get('enabled', {});
+function isEnabled(id) { return enabled[id] !== false; } // neue Plugins sind standardmäßig an
+
+// ---------- Plugin 1: Notizen ----------
+registerPlugin({
+  id: 'notizen',
+  name: 'Notizen',
+  description: 'Kurze Notizen speichern, anzeigen und löschen.',
+  commands: [
+    { name: 'notiz', usage: '/notiz <Text> – Notiz speichern',
+      run(args) {
+        if (!args) return 'Bitte Text angeben, z. B. /notiz Milch kaufen';
+        const notes = store.get('notes', []);
+        notes.push({ text: args, ts: Date.now() });
+        store.set('notes', notes);
+        return 'Notiz gespeichert (Nr. ' + notes.length + ').';
+      } },
+    { name: 'notizen', usage: '/notizen – alle Notizen anzeigen',
+      run() {
+        const notes = store.get('notes', []);
+        if (!notes.length) return 'Noch keine Notizen vorhanden.';
+        return notes.map((n, i) => (i + 1) + '. ' + n.text).join('\n');
+      } },
+    { name: 'loeschen', usage: '/loeschen <Nr> – Notiz löschen',
+      run(args) {
+        const notes = store.get('notes', []);
+        const i = parseInt(args, 10) - 1;
+        if (isNaN(i) || i < 0 || i >= notes.length) return 'Ungültige Nummer. Siehe /notizen.';
+        const removed = notes.splice(i, 1)[0];
+        store.set('notes', notes);
+        return 'Gelöscht: ' + removed.text;
+      } }
+  ]
+});
+
+// ---------- Plugin 2: Hilfe ----------
+registerPlugin({
+  id: 'hilfe',
+  name: 'Befehle & Hilfe',
+  description: 'Zeigt alle verfügbaren Befehle und leert den Chat.',
+  commands: [
+    { name: 'hilfe', usage: '/hilfe – diese Übersicht',
+      run() {
+        const lines = [];
+        plugins.forEach(p => {
+          if (!isEnabled(p.id)) return;
+          p.commands.forEach(c => lines.push(c.usage));
+        });
+        return 'Verfügbare Befehle:\n' + lines.join('\n');
+      } },
+    { name: 'leeren', usage: '/leeren – Chatverlauf löschen',
+      run() { clearChat(); return 'Chat geleert. Notizen bleiben erhalten.'; } }
+  ]
+});
+
+// ---------- Befehlsverarbeitung ----------
+function handleInput(text) {
+  if (!text.startsWith('/')) {
+    return 'Noch kein KI-Modell verbunden. Tippe /hilfe für die verfügbaren Befehle.';
+  }
+  const parts = text.slice(1).trim().split(/\s+/);
+  const cmd = (parts.shift() || '').toLowerCase();
+  const args = parts.join(' ');
+  for (const p of plugins) {
+    if (!isEnabled(p.id)) continue;
+    const c = p.commands.find(c => c.name === cmd);
+    if (c) {
+      try { return c.run(args); }
+      catch (e) { return 'Fehler im Plugin „' + p.name + '“: ' + e.message; }
+    }
+  }
+  return 'Unbekannter Befehl oder Plugin ausgeschaltet: /' + cmd;
+}
+
+function send() {
+  const input = document.getElementById('input');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  addMessage('user', text);
+  const reply = handleInput(text);
+  if (reply) addMessage('jarvis', reply);
+}
+
+// ---------- Plugin-Übersicht ----------
+function renderPlugins() {
+  const list = document.getElementById('pluginList');
+  list.innerHTML = '';
+  plugins.forEach(p => {
+    const row = document.createElement('div');
+    row.className = 'plugin';
+    const info = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = p.name;
+    const desc = document.createElement('small');
+    desc.textContent = p.description;
+    info.appendChild(title);
+    info.appendChild(desc);
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = isEnabled(p.id);
+    box.addEventListener('change', () => {
+      enabled[p.id] = box.checked;
+      store.set('enabled', enabled);
+    });
+    row.appendChild(info);
+    row.appendChild(box);
+    list.appendChild(row);
+  });
+}
+
+// ---------- Start ----------
+document.getElementById('send').addEventListener('click', send);
+document.getElementById('input').addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); send(); }
+});
+document.getElementById('pluginBtn').addEventListener('click', () => {
+  renderPlugins();
+  document.getElementById('plugins').classList.add('open');
+});
+document.getElementById('pluginClose').addEventListener('click', () => {
+  document.getElementById('plugins').classList.remove('open');
+});
+
+renderAll();
+if (!messages.length) {
+  addMessage('jarvis', 'JARVIS online. Tippe /hilfe, um die Befehle zu sehen.');
+}
+</script>
+</body>
+</html>
