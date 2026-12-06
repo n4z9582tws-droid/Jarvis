@@ -48,7 +48,12 @@
   .card { background:var(--panel); border:1px solid var(--line); border-radius:16px;
     display:flex; flex-direction:column; min-height:0; overflow:hidden; }
   .card h2 { margin:0; padding:12px 16px; font-size:13px; letter-spacing:3px; text-transform:uppercase;
-    color:var(--accent); border-bottom:1px solid var(--line); }
+    color:var(--accent); border-bottom:1px solid var(--line); display:flex; align-items:center;
+    justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .card-tools { display:flex; align-items:center; gap:6px; letter-spacing:0; text-transform:none; }
+  .tool-btn { font-size:12px; padding:5px 10px; border-radius:8px; background:#0a0f18;
+    border:1px solid var(--line); color:var(--text); cursor:pointer; }
+  .tool-btn.on { background:var(--accent); color:#1a0507; border-color:var(--accent); font-weight:600; }
   #chatCard { height:62dvh; }
   @media (min-width:820px) { #chatCard { height:auto; } }
   #side { display:flex; flex-direction:column; gap:14px; min-height:0; }
@@ -63,6 +68,8 @@
   .user { align-self:flex-end; background:#5a1a22; }
   .jarvis { align-self:flex-start; background:#161d2b; border:1px solid var(--line); }
   .time { display:block; margin-top:4px; font-size:11px; color:var(--mute); }
+  #voiceBar { padding:6px 14px; font-size:12px; color:var(--mute); border-top:1px solid var(--line);
+    background:#0a0f18; display:none; }
   #bar { display:flex; gap:8px; padding:10px 12px; border-top:1px solid var(--line); }
   #input { flex:1; font-size:16px; color:var(--text); background:#0a0f18;
     border:1px solid var(--line); border-radius:12px; padding:12px; outline:none; }
@@ -122,7 +129,7 @@
           'border:1px solid #fff;background:transparent;color:#fff';
         b.onclick = function () {
           try {
-            ['messages', 'enabled', 'aiModel', 'aiMode'].forEach(function (k) { localStorage.removeItem('jarvis.' + k); });
+            ['messages', 'enabled', 'aiModel', 'aiMode', 'voiceEnabled'].forEach(function (k) { localStorage.removeItem('jarvis.' + k); });
           } catch (e) {}
           location.reload();
         };
@@ -168,8 +175,15 @@
 
   <div id="grid">
     <section class="card" id="chatCard">
-      <h2>Chat</h2>
+      <h2>
+        <span>Chat</span>
+        <span class="card-tools">
+          <button type="button" class="tool-btn" id="voiceToggle" aria-pressed="false">Stimme: Aus</button>
+          <button type="button" class="tool-btn" id="voiceStop" style="display:none">Stopp</button>
+        </span>
+      </h2>
       <div id="messages"></div>
+      <div id="voiceBar"></div>
       <div id="bar">
         <input id="input" type="text" placeholder="Nachricht oder /hilfe" autocomplete="off" autocapitalize="sentences">
         <button id="send">Senden</button>
@@ -240,6 +254,134 @@ const store = {
   }
 };
 
+// ---------- Sprachausgabe (Web Speech API / speechSynthesis) ----------
+const voiceToggleBtn = document.getElementById('voiceToggle');
+const voiceStopBtn = document.getElementById('voiceStop');
+const voiceBar = document.getElementById('voiceBar');
+
+let voiceEnabled = Boolean(store.get('voiceEnabled', false));
+let speakingTimer = null;
+
+function hasSpeechSynthesis() {
+  return typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
+}
+
+function setVoiceStatus(msg) {
+  if (!msg) {
+    voiceBar.style.display = 'none';
+    voiceBar.textContent = '';
+  } else {
+    voiceBar.style.display = 'block';
+    voiceBar.textContent = msg;
+  }
+}
+
+function pickGermanVoice() {
+  if (!hasSpeechSynthesis()) return null;
+  const voices = window.speechSynthesis.getVoices() || [];
+  if (!voices.length) return null;
+  return (
+    voices.find(v => /^de[-_]/i.test(v.lang) && /natural|enhanced|premium|siri|anna|viktor|markus|helena/i.test(v.name)) ||
+    voices.find(v => /^de[-_]/i.test(v.lang)) ||
+    null
+  );
+}
+
+function cleanTextForSpeech(text) {
+  return String(text || '')
+    .replace(/```[\s\S]*?```/g, ' Codeblock ausgelassen. ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/[#*_~]+/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function updateVoiceUI(isSpeaking) {
+  voiceToggleBtn.classList.toggle('on', voiceEnabled);
+  voiceToggleBtn.setAttribute('aria-pressed', voiceEnabled ? 'true' : 'false');
+  voiceToggleBtn.textContent = voiceEnabled ? 'Stimme: An' : 'Stimme: Aus';
+  voiceStopBtn.style.display = isSpeaking ? 'inline-block' : 'none';
+  if (!isSpeaking && !ai.busy) {
+    core.classList.remove('active');
+  }
+}
+
+function stopSpeaking(clearMsg) {
+  clearTimeout(speakingTimer);
+  if (hasSpeechSynthesis()) {
+    try { window.speechSynthesis.cancel(); } catch (e) {}
+  }
+  updateVoiceUI(false);
+  if (clearMsg) setVoiceStatus('');
+}
+
+function speakText(rawText, force) {
+  if (!force && !voiceEnabled) return;
+  if (!hasSpeechSynthesis()) {
+    setVoiceStatus('Sprachausgabe wird von diesem Browser/iPad nicht unterstützt.');
+    return;
+  }
+  const clean = cleanTextForSpeech(rawText);
+  if (!clean) return;
+
+  // Begrenzt sehr lange Antworten für flüssiges Vorlesen auf iPadOS
+  const spokenText = clean.length > 900 ? clean.slice(0, 900) + ' … gekürzt.' : clean;
+
+  stopSpeaking(false);
+  try {
+    const utter = new SpeechSynthesisUtterance(spokenText);
+    const deVoice = pickGermanVoice();
+    if (deVoice) {
+      utter.voice = deVoice;
+      utter.lang = deVoice.lang || 'de-DE';
+    } else {
+      utter.lang = 'de-DE';
+    }
+    utter.rate = 1.02;
+    utter.pitch = 1.0;
+
+    utter.onstart = () => {
+      updateVoiceUI(true);
+      core.classList.add('active');
+      setVoiceStatus('JARVIS spricht (' + (deVoice ? deVoice.name : 'de-DE') + ') …');
+    };
+    utter.onend = () => {
+      clearTimeout(speakingTimer);
+      updateVoiceUI(false);
+      setVoiceStatus(voiceEnabled ? 'Sprachausgabe bereit.' : '');
+    };
+    utter.onerror = (ev) => {
+      clearTimeout(speakingTimer);
+      updateVoiceUI(false);
+      const code = ev && ev.error ? ev.error : 'unbekannt';
+      if (code === 'interrupted' || code === 'canceled') {
+        setVoiceStatus('');
+      } else {
+        setVoiceStatus('Sprachausgabe-Hinweis: ' + code + ' (ggf. erneut auf „Senden“ oder „Stimme“ tippen).');
+      }
+    };
+
+    window.speechSynthesis.speak(utter);
+    // Fallback, falls iPadOS onend bei manchen Stimmen verschluckt
+    speakingTimer = setTimeout(() => {
+      updateVoiceUI(false);
+      if (voiceEnabled) setVoiceStatus('Sprachausgabe bereit.');
+    }, Math.min(25000, Math.max(4000, spokenText.length * 85)));
+  } catch (e) {
+    updateVoiceUI(false);
+    setVoiceStatus('Sprachausgabe fehlgeschlagen: ' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+if (hasSpeechSynthesis() && typeof window.speechSynthesis.addEventListener === 'function') {
+  window.speechSynthesis.addEventListener('voiceschanged', () => {
+    if (voiceEnabled && !voiceBar.textContent) {
+      setVoiceStatus('Sprachausgabe bereit.');
+    }
+  });
+}
+
 // ---------- Chat ----------
 let messages = store.get('messages', []);
 if (!Array.isArray(messages)) messages = [];
@@ -277,15 +419,19 @@ function persist() {
   store.set('messages', messages);
 }
 
-function addMessage(role, text) {
+function addMessage(role, text, options = {}) {
   const m = { role, text, ts: Date.now() };
   messages.push(m);
   persist();
   renderMessage(m);
   msgBox.scrollTop = msgBox.scrollHeight;
+  if (role === 'jarvis' && options.speak !== false && voiceEnabled) {
+    speakText(text, false);
+  }
 }
 
 function clearChat() {
+  stopSpeaking(true);
   messages = [];
   store.set('messages', messages);
   renderAll();
@@ -298,14 +444,12 @@ function getNotes() {
 }
 
 // ---------- Plugin-System ----------
-// Ein Plugin ist ein Objekt: { id, name, description, commands: [{ name, usage, run(args) }] }
-// Ein neues Modul = ein neuer registerPlugin({...})-Block. Mehr ist nicht nötig.
 const plugins = [];
 function registerPlugin(plugin) { plugins.push(plugin); }
 
 let enabled = store.get('enabled', {});
 if (!enabled || typeof enabled !== 'object' || Array.isArray(enabled)) enabled = {};
-function isEnabled(id) { return enabled[id] !== false; } // neue Plugins sind standardmäßig an
+function isEnabled(id) { return enabled[id] !== false; }
 
 // ---------- Plugin 1: Notizen ----------
 registerPlugin({
@@ -380,7 +524,6 @@ function handleCommand(text) {
 const SYSTEM_PROMPT = 'Du bist JARVIS, ein persönlicher Assistent. Antworte immer auf Deutsch, kurz und sachlich. Erfinde keine Fakten. Wenn du etwas nicht sicher weißt, sage ehrlich: „Das weiß ich nicht sicher.“';
 
 const ai = { state: 'idle', engine: null, modelId: null, busy: false, progress: 0, history: [], extHistory: [] };
-// Zustände der lokalen KI: idle, loading, ready, unsupported, error
 
 let aiMode = store.get('aiMode', 'local');
 if (aiMode !== 'external') aiMode = 'local';
@@ -393,7 +536,6 @@ const extBox = document.getElementById('extBox');
 
 // ---------- Lokale KI (WebLLM, läuft komplett im Browser) ----------
 const WEBLLM_URL = 'https://esm.run/@mlc-ai/web-llm@0.2.87';
-// Reihenfolge: klein -> groß. Große Modelle brauchen viel Speicher und können Safari zum Absturz bringen.
 const MODELS = [
   { id: 'SmolLM2-360M-Instruct-q4f16_1-MLC', label: 'SmolLM2 360M – sehr schnell, aber schwach (ca. 380 MB)' },
   { id: 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC', label: 'Qwen2.5 0.5B – einfach (ca. 950 MB)' },
@@ -524,6 +666,7 @@ async function askLocal(text) {
     m.text = out.trim() || '(keine Antwort erhalten)';
     el.txt.textContent = m.text;
     ai.history.push({ role: 'assistant', content: m.text });
+    if (voiceEnabled) speakText(m.text, false);
   } catch (e) {
     m.text = 'KI-Fehler: ' + ((e && e.message) ? e.message : String(e));
     el.txt.textContent = m.text;
@@ -604,7 +747,6 @@ function clearApiKey() {
   renderStatus();
 }
 
-// Schickt die Nachrichten an die externe API und gibt den Antworttext zurück. Wirft verständliche Fehler.
 async function callExternal(msgs, maxTokens) {
   const key = getApiKey();
   if (!key) {
@@ -688,6 +830,7 @@ async function askExternal(text) {
     const out = await callExternal(request, 600);
     m.text = out || '(keine Antwort erhalten)';
     ai.extHistory.push({ role: 'assistant', content: m.text });
+    if (voiceEnabled) speakText(m.text, false);
   } catch (e) {
     m.text = 'Externe KI: ' + ((e && e.message) ? e.message : String(e));
     ai.extHistory.pop();
@@ -802,7 +945,7 @@ async function send() {
   addMessage('user', text);
   if (text.startsWith('/')) {
     const reply = handleCommand(text);
-    if (reply) addMessage('jarvis', reply);
+    if (reply) addMessage('jarvis', reply, { speak: false });
     renderNotes();
     renderStatus();
   } else {
@@ -811,6 +954,22 @@ async function send() {
 }
 
 // ---------- Start ----------
+voiceToggleBtn.addEventListener('click', () => {
+  voiceEnabled = !voiceEnabled;
+  store.set('voiceEnabled', voiceEnabled);
+  if (!voiceEnabled) {
+    stopSpeaking(true);
+  } else {
+    updateVoiceUI(false);
+    setVoiceStatus('Sprachausgabe aktiviert.');
+    speakText('Stimme aktiviert, Boss.', true);
+  }
+});
+
+voiceStopBtn.addEventListener('click', () => {
+  stopSpeaking(true);
+});
+
 document.getElementById('send').addEventListener('click', send);
 document.getElementById('input').addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); send(); }
@@ -824,12 +983,21 @@ apiClearBtn.addEventListener('click', clearApiKey);
 core.addEventListener('click', () => {
   pulseCore();
   document.getElementById('greet').textContent = 'Ja, Boss?';
+  if (voiceEnabled) {
+    speakText('Ja, Boss?', true);
+  }
   document.getElementById('input').focus();
 });
 
 try {
   apiBaseInput.value = getApiBase();
   apiModelInput.value = getApiModel();
+  updateVoiceUI(false);
+  if (!hasSpeechSynthesis()) {
+    setVoiceStatus('Hinweis: Dieser Browser unterstützt keine Sprachausgabe (speechSynthesis).');
+  } else if (voiceEnabled) {
+    setVoiceStatus('Sprachausgabe bereit.');
+  }
   renderApi();
   renderAll();
   renderPlugins();
@@ -837,7 +1005,7 @@ try {
   setAi('idle');
   setMode(aiMode);
   if (!messages.length) {
-    addMessage('jarvis', 'JARVIS online. Tippe /hilfe für Befehle. Für freie Antworten: „KI laden“ (lokal) oder Modus „Extern (API)“ einrichten.');
+    addMessage('jarvis', 'JARVIS online. Tippe /hilfe für Befehle. Für freie Antworten: „KI laden“ (lokal) oder Modus „Extern (API)“ einrichten.', { speak: false });
   }
 } catch (e) {
   window.__jarvisError('Fehler beim Start: ' + ((e && e.message) ? e.message : String(e)));
