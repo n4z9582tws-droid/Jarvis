@@ -50,7 +50,7 @@
   .card h2 { margin:0; padding:12px 16px; font-size:13px; letter-spacing:3px; text-transform:uppercase;
     color:var(--accent); border-bottom:1px solid var(--line); display:flex; align-items:center;
     justify-content:space-between; gap:8px; flex-wrap:wrap; }
-  .card-tools { display:flex; align-items:center; gap:6px; letter-spacing:0; text-transform:none; }
+  .card-tools { display:flex; align-items:center; gap:6px; letter-spacing:0; text-transform:none; flex-wrap:wrap; }
   .tool-btn { font-size:12px; padding:5px 10px; border-radius:8px; background:#0a0f18;
     border:1px solid var(--line); color:var(--text); cursor:pointer; }
   .tool-btn.on { background:var(--accent); color:#1a0507; border-color:var(--accent); font-weight:600; }
@@ -61,7 +61,11 @@
   #side .card.fixed { flex:none; }
   .body { padding:12px 14px; overflow-y:auto; flex:1; min-height:0; }
 
-  /* ----- Chat ----- */
+  /* ----- Chat & Voice Panel ----- */
+  #voicePanel { display:none; padding:10px 14px; border-bottom:1px solid var(--line); background:#0a0f18; }
+  #voicePanel.open { display:block; }
+  #voicePanel .field { margin-bottom:8px; font-size:14px; padding:8px 10px; }
+  #voicePanel .lbl { font-size:11px; }
   #messages { display:flex; flex-direction:column; gap:10px; padding:14px; overflow-y:auto; flex:1; min-height:0; }
   .msg { max-width:85%; padding:10px 14px; border-radius:14px; white-space:pre-wrap;
     word-wrap:break-word; line-height:1.4; }
@@ -129,7 +133,7 @@
           'border:1px solid #fff;background:transparent;color:#fff';
         b.onclick = function () {
           try {
-            ['messages', 'enabled', 'aiModel', 'aiMode', 'voiceEnabled'].forEach(function (k) { localStorage.removeItem('jarvis.' + k); });
+            ['messages', 'enabled', 'aiModel', 'aiMode', 'voiceEnabled', 'voiceEngine', 'fishVoiceId'].forEach(function (k) { localStorage.removeItem('jarvis.' + k); });
           } catch (e) {}
           location.reload();
         };
@@ -179,9 +183,23 @@
         <span>Chat</span>
         <span class="card-tools">
           <button type="button" class="tool-btn" id="voiceToggle" aria-pressed="false">Stimme: Aus</button>
+          <button type="button" class="tool-btn" id="voiceEngineBtn" title="Sprachquelle wählen">Quelle: Fish</button>
+          <button type="button" class="tool-btn" id="voiceConfigBtn" title="Fish-Key & Voice-ID">Fish-Setup</button>
           <button type="button" class="tool-btn" id="voiceStop" style="display:none">Stopp</button>
         </span>
       </h2>
+      <div id="voicePanel">
+        <label class="lbl" for="fishVoiceIdInput">Fish Audio Voice-ID (lokal gespeichert)</label>
+        <input class="field" id="fishVoiceIdInput" type="text" placeholder="3438174b755342b495ea2b8aeef5a010" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <label class="lbl" for="fishApiKeyInput">Fish Audio API-Key (wird nur auf diesem iPad gespeichert)</label>
+        <input class="field" id="fishApiKeyInput" type="password" placeholder="Fish API-Key einfügen…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <div class="row">
+          <button type="button" id="fishSaveBtn">Speichern</button>
+          <button type="button" id="fishTestBtn">Stimme testen</button>
+          <button type="button" id="fishClearBtn">Key löschen</button>
+        </div>
+        <div id="fishHint" class="empty" style="margin-top:8px;font-size:12px;"></div>
+      </div>
       <div id="messages"></div>
       <div id="voiceBar"></div>
       <div id="bar">
@@ -254,13 +272,42 @@ const store = {
   }
 };
 
-// ---------- Sprachausgabe (Web Speech API / speechSynthesis) ----------
+// ---------- Sprachausgabe (Fish Audio + Web Speech API Fallback) ----------
+const DEFAULT_FISH_VOICE_ID = '3438174b755342b495ea2b8aeef5a010';
+const FISH_TTS_URL = 'https://api.fish.audio/v1/tts';
+
 const voiceToggleBtn = document.getElementById('voiceToggle');
+const voiceEngineBtn = document.getElementById('voiceEngineBtn');
+const voiceConfigBtn = document.getElementById('voiceConfigBtn');
 const voiceStopBtn = document.getElementById('voiceStop');
+const voicePanel = document.getElementById('voicePanel');
+const fishVoiceIdInput = document.getElementById('fishVoiceIdInput');
+const fishApiKeyInput = document.getElementById('fishApiKeyInput');
+const fishSaveBtn = document.getElementById('fishSaveBtn');
+const fishTestBtn = document.getElementById('fishTestBtn');
+const fishClearBtn = document.getElementById('fishClearBtn');
+const fishHint = document.getElementById('fishHint');
 const voiceBar = document.getElementById('voiceBar');
 
 let voiceEnabled = Boolean(store.get('voiceEnabled', false));
+let voiceEngine = store.get('voiceEngine', 'fish');
+if (voiceEngine !== 'browser' && voiceEngine !== 'fish') voiceEngine = 'fish';
+
 let speakingTimer = null;
+let currentAudio = null;
+let currentAudioUrl = null;
+let ttsAbortCtrl = null;
+let isSpeakingNow = false;
+
+function getFishVoiceId() {
+  const v = store.get('fishVoiceId', '');
+  return (typeof v === 'string' && v.trim()) ? v.trim() : DEFAULT_FISH_VOICE_ID;
+}
+
+function getFishApiKey() {
+  const k = store.get('fishApiKey', '');
+  return typeof k === 'string' ? k.trim() : '';
+}
 
 function hasSpeechSynthesis() {
   return typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
@@ -274,6 +321,14 @@ function setVoiceStatus(msg) {
     voiceBar.style.display = 'block';
     voiceBar.textContent = msg;
   }
+}
+
+function renderFishHint() {
+  const key = getFishApiKey();
+  const vid = getFishVoiceId();
+  fishHint.textContent =
+    'Voice-ID: ' + vid +
+    ' · API-Key: ' + (key ? 'gespeichert (…' + key.slice(-4) + ')' : 'nicht gesetzt (Fallback auf Browser-Stimme)');
 }
 
 function pickGermanVoice() {
@@ -297,18 +352,39 @@ function cleanTextForSpeech(text) {
     .trim();
 }
 
-function updateVoiceUI(isSpeaking) {
+function updateVoiceUI(speaking) {
+  isSpeakingNow = Boolean(speaking);
   voiceToggleBtn.classList.toggle('on', voiceEnabled);
   voiceToggleBtn.setAttribute('aria-pressed', voiceEnabled ? 'true' : 'false');
   voiceToggleBtn.textContent = voiceEnabled ? 'Stimme: An' : 'Stimme: Aus';
-  voiceStopBtn.style.display = isSpeaking ? 'inline-block' : 'none';
-  if (!isSpeaking && !ai.busy) {
+  voiceEngineBtn.textContent = voiceEngine === 'fish' ? 'Quelle: Fish' : 'Quelle: System';
+  voiceStopBtn.style.display = isSpeakingNow ? 'inline-block' : 'none';
+  if (!isSpeakingNow && !ai.busy) {
     core.classList.remove('active');
+  }
+}
+
+function cleanupAudioUrl() {
+  if (currentAudioUrl) {
+    try { URL.revokeObjectURL(currentAudioUrl); } catch (e) {}
+    currentAudioUrl = null;
   }
 }
 
 function stopSpeaking(clearMsg) {
   clearTimeout(speakingTimer);
+  if (ttsAbortCtrl) {
+    try { ttsAbortCtrl.abort(); } catch (e) {}
+    ttsAbortCtrl = null;
+  }
+  if (currentAudio) {
+    try {
+      currentAudio.pause();
+      currentAudio.currentTime = 0;
+    } catch (e) {}
+    currentAudio = null;
+  }
+  cleanupAudioUrl();
   if (hasSpeechSynthesis()) {
     try { window.speechSynthesis.cancel(); } catch (e) {}
   }
@@ -316,19 +392,11 @@ function stopSpeaking(clearMsg) {
   if (clearMsg) setVoiceStatus('');
 }
 
-function speakText(rawText, force) {
-  if (!force && !voiceEnabled) return;
+function speakWithBrowser(spokenText, statusPrefix) {
   if (!hasSpeechSynthesis()) {
     setVoiceStatus('Sprachausgabe wird von diesem Browser/iPad nicht unterstützt.');
     return;
   }
-  const clean = cleanTextForSpeech(rawText);
-  if (!clean) return;
-
-  // Begrenzt sehr lange Antworten für flüssiges Vorlesen auf iPadOS
-  const spokenText = clean.length > 900 ? clean.slice(0, 900) + ' … gekürzt.' : clean;
-
-  stopSpeaking(false);
   try {
     const utter = new SpeechSynthesisUtterance(spokenText);
     const deVoice = pickGermanVoice();
@@ -344,7 +412,7 @@ function speakText(rawText, force) {
     utter.onstart = () => {
       updateVoiceUI(true);
       core.classList.add('active');
-      setVoiceStatus('JARVIS spricht (' + (deVoice ? deVoice.name : 'de-DE') + ') …');
+      setVoiceStatus((statusPrefix ? statusPrefix + ' · ' : '') + 'JARVIS spricht (' + (deVoice ? deVoice.name : 'de-DE') + ') …');
     };
     utter.onend = () => {
       clearTimeout(speakingTimer);
@@ -358,25 +426,152 @@ function speakText(rawText, force) {
       if (code === 'interrupted' || code === 'canceled') {
         setVoiceStatus('');
       } else {
-        setVoiceStatus('Sprachausgabe-Hinweis: ' + code + ' (ggf. erneut auf „Senden“ oder „Stimme“ tippen).');
+        setVoiceStatus('Sprachausgabe-Hinweis: ' + code);
       }
     };
 
     window.speechSynthesis.speak(utter);
-    // Fallback, falls iPadOS onend bei manchen Stimmen verschluckt
     speakingTimer = setTimeout(() => {
       updateVoiceUI(false);
       if (voiceEnabled) setVoiceStatus('Sprachausgabe bereit.');
     }, Math.min(25000, Math.max(4000, spokenText.length * 85)));
   } catch (e) {
     updateVoiceUI(false);
-    setVoiceStatus('Sprachausgabe fehlgeschlagen: ' + ((e && e.message) ? e.message : String(e)));
+    setVoiceStatus('Browser-Stimme fehlgeschlagen: ' + ((e && e.message) ? e.message : String(e)));
   }
+}
+
+async function speakWithFishAudio(spokenText, allowBrowserFallback) {
+  const apiKey = getFishApiKey();
+  const voiceId = getFishVoiceId();
+  if (!apiKey) {
+    if (allowBrowserFallback) {
+      speakWithBrowser(spokenText, 'Kein Fish-Key – Systemstimme');
+    } else {
+      setVoiceStatus('Bitte zuerst deinen Fish Audio API-Key unter „Fish-Setup“ speichern.');
+    }
+    return;
+  }
+
+  updateVoiceUI(true);
+  core.classList.add('active');
+  setVoiceStatus('Lade Fish Audio Stimme …');
+
+  const ctrl = new AbortController();
+  ttsAbortCtrl = ctrl;
+  const timeout = setTimeout(() => ctrl.abort(), 20000);
+
+  try {
+    const res = await fetch(FISH_TTS_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + apiKey,
+        'model': 's1'
+      },
+      body: JSON.stringify({
+        text: spokenText,
+        reference_id: voiceId,
+        format: 'mp3',
+        normalize: true
+      }),
+      signal: ctrl.signal
+    });
+    clearTimeout(timeout);
+    if (ttsAbortCtrl === ctrl) ttsAbortCtrl = null;
+
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const errJson = await res.json();
+        detail = errJson && (errJson.message || errJson.detail || '');
+      } catch (e) {}
+      throw new Error('Fish Audio Fehler (' + res.status + ')' + (detail ? ': ' + String(detail).slice(0, 120) : ''));
+    }
+
+    const blob = await res.blob();
+    if (!blob || !blob.size) {
+      throw new Error('Leere Audioantwort von Fish Audio erhalten.');
+    }
+
+    cleanupAudioUrl();
+    const url = URL.createObjectURL(blob);
+    currentAudioUrl = url;
+    const audio = new Audio(url);
+    currentAudio = audio;
+
+    audio.onplay = () => {
+      updateVoiceUI(true);
+      core.classList.add('active');
+      setVoiceStatus('JARVIS spricht (Fish Audio) …');
+    };
+    audio.onended = () => {
+      cleanupAudioUrl();
+      currentAudio = null;
+      updateVoiceUI(false);
+      setVoiceStatus(voiceEnabled ? 'Sprachausgabe bereit.' : '');
+    };
+    audio.onerror = () => {
+      cleanupAudioUrl();
+      currentAudio = null;
+      updateVoiceUI(false);
+      setVoiceStatus('Audio konnte auf dem iPad nicht abgespielt werden.');
+    };
+
+    await audio.play();
+  } catch (e) {
+    clearTimeout(timeout);
+    if (ttsAbortCtrl === ctrl) ttsAbortCtrl = null;
+    if (e && e.name === 'AbortError') {
+      updateVoiceUI(false);
+      setVoiceStatus('');
+      return;
+    }
+    const errMsg = (e && e.message) ? e.message : String(e);
+    updateVoiceUI(false);
+    if (allowBrowserFallback) {
+      speakWithBrowser(spokenText, 'Fish-Fallback (' + errMsg + ')');
+    } else {
+      setVoiceStatus(errMsg);
+    }
+  }
+}
+
+function speakText(rawText, force) {
+  if (!force && !voiceEnabled) return;
+  const clean = cleanTextForSpeech(rawText);
+  if (!clean) return;
+  const spokenText = clean.length > 900 ? clean.slice(0, 900) + ' … gekürzt.' : clean;
+
+  stopSpeaking(false);
+  if (voiceEngine === 'fish') {
+    speakWithFishAudio(spokenText, true);
+  } else {
+    speakWithBrowser(spokenText, '');
+  }
+}
+
+function saveFishSettings() {
+  const vid = (fishVoiceIdInput.value || '').trim();
+  const key = (fishApiKeyInput.value || '').replace(/\s+/g, '');
+  store.set('fishVoiceId', vid || DEFAULT_FISH_VOICE_ID);
+  if (key) {
+    if (!/^[\x21-\x7E]+$/.test(key)) {
+      setVoiceStatus('Fish API-Key enthält ungültige Zeichen.');
+      return false;
+    }
+    store.set('fishApiKey', key);
+  }
+  fishVoiceIdInput.value = getFishVoiceId();
+  fishApiKeyInput.value = '';
+  renderFishHint();
+  setVoiceStatus('Fish-Audio-Einstellungen gespeichert ✓');
+  return true;
 }
 
 if (hasSpeechSynthesis() && typeof window.speechSynthesis.addEventListener === 'function') {
   window.speechSynthesis.addEventListener('voiceschanged', () => {
-    if (voiceEnabled && !voiceBar.textContent) {
+    if (voiceEnabled && voiceEngine === 'browser' && !voiceBar.textContent) {
       setVoiceStatus('Sprachausgabe bereit.');
     }
   });
@@ -674,7 +869,7 @@ async function askLocal(text) {
   }
   persist();
   ai.busy = false;
-  core.classList.remove('active');
+  if (!isSpeakingNow) core.classList.remove('active');
 }
 
 // ---------- Externe KI (OpenAI-kompatible Chat-Completions-API) ----------
@@ -839,7 +1034,7 @@ async function askExternal(text) {
   msgBox.scrollTop = msgBox.scrollHeight;
   persist();
   ai.busy = false;
-  core.classList.remove('active');
+  if (!isSpeakingNow) core.classList.remove('active');
 }
 
 // ---------- Modus-Umschalter ----------
@@ -861,7 +1056,7 @@ async function askAI(text) {
 // ---------- Dashboard-Anzeige ----------
 function pulseCore() {
   core.classList.add('active');
-  setTimeout(() => { if (!ai.busy) core.classList.remove('active'); }, 1200);
+  setTimeout(() => { if (!ai.busy && !isSpeakingNow) core.classList.remove('active'); }, 1200);
 }
 
 function renderStatus() {
@@ -966,6 +1161,37 @@ voiceToggleBtn.addEventListener('click', () => {
   }
 });
 
+voiceEngineBtn.addEventListener('click', () => {
+  voiceEngine = voiceEngine === 'fish' ? 'browser' : 'fish';
+  store.set('voiceEngine', voiceEngine);
+  updateVoiceUI(isSpeakingNow);
+  setVoiceStatus('Sprachquelle: ' + (voiceEngine === 'fish' ? 'Fish Audio' : 'Systemstimme'));
+});
+
+voiceConfigBtn.addEventListener('click', () => {
+  voicePanel.classList.toggle('open');
+  if (voicePanel.classList.contains('open')) {
+    fishVoiceIdInput.value = getFishVoiceId();
+    renderFishHint();
+  }
+});
+
+fishSaveBtn.addEventListener('click', () => {
+  saveFishSettings();
+});
+
+fishTestBtn.addEventListener('click', () => {
+  saveFishSettings();
+  speakText('Systemcheck abgeschlossen, Boss. Die neue Stimme ist bereit.', true);
+});
+
+fishClearBtn.addEventListener('click', () => {
+  store.remove('fishApiKey');
+  fishApiKeyInput.value = '';
+  renderFishHint();
+  setVoiceStatus('Fish API-Key gelöscht.');
+});
+
 voiceStopBtn.addEventListener('click', () => {
   stopSpeaking(true);
 });
@@ -992,11 +1218,11 @@ core.addEventListener('click', () => {
 try {
   apiBaseInput.value = getApiBase();
   apiModelInput.value = getApiModel();
+  fishVoiceIdInput.value = getFishVoiceId();
+  renderFishHint();
   updateVoiceUI(false);
-  if (!hasSpeechSynthesis()) {
-    setVoiceStatus('Hinweis: Dieser Browser unterstützt keine Sprachausgabe (speechSynthesis).');
-  } else if (voiceEnabled) {
-    setVoiceStatus('Sprachausgabe bereit.');
+  if (voiceEnabled) {
+    setVoiceStatus('Sprachausgabe bereit (' + (voiceEngine === 'fish' ? 'Fish Audio' : 'Systemstimme') + ').');
   }
   renderApi();
   renderAll();
